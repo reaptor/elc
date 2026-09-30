@@ -1,0 +1,209 @@
+// Built-in model of the FSharp.Core subset supported by elc.
+// Parsed by elc's own parser; bodies are `jsNative` and ignored. Everything here is auto-opened.
+// JS symbol of `module X = let f` is `$.X.f`; top-level `let f` is `$.f`.
+module FSharpCore
+
+type option<'T> =
+    | None
+    | Some of 'T
+
+type Result<'T, 'E> =
+    | Ok of 'T
+    | Error of 'E
+
+let id (x: 'a) : 'a = jsNative
+let not (b: bool) : bool = jsNative
+let fst (t: 'a * 'b) : 'a = jsNative
+let snd (t: 'a * 'b) : 'b = jsNative
+let ignore (x: 'a) : unit = jsNative
+let failwith (msg: string) : 'a = jsNative
+let raise (e: exn) : 'a = jsNative
+let string (x: 'a) : string = jsNative
+let int (x: 'a) : int = jsNative
+let float (x: 'a) : float = jsNative
+let char (x: 'a) : char = jsNative
+let abs (x: 'a) : 'a when 'a : numeric = jsNative
+let max (a: 'a) (b: 'a) : 'a when 'a : comparison = jsNative
+let min (a: 'a) (b: 'a) : 'a when 'a : comparison = jsNative
+let compare (a: 'a) (b: 'a) : int when 'a : comparison = jsNative
+let sprintf (format: string) : 'a = jsNative
+let printfn (format: string) : 'a = jsNative
+let failwithf (format: string) : 'a = jsNative
+let box (x: 'a) : obj = jsNative
+let unbox (x: obj) : 'a = jsNative
+let round (x: float) : float = jsNative
+let floor (x: float) : float = jsNative
+let ceil (x: float) : float = jsNative
+let sqrt (x: float) : float = jsNative
+
+type Async<'T> = class end
+
+module Async =
+    let Sleep (milliseconds: int) : Async<unit> = jsNative
+    let StartImmediate (computation: Async<unit>) : unit = jsNative
+    let Start (computation: Async<unit>) : unit = jsNative
+    let Ignore (computation: Async<'T>) : Async<unit> = jsNative
+    let Parallel (computations: Async<'T> list) : Async<'T array> = jsNative
+
+type Map<'K, 'V when 'K : comparison> = class end
+type Set<'T when 'T : comparison> = class end
+
+module Map =
+    let empty<'K, 'V when 'K : comparison> : Map<'K, 'V> = jsNative
+    let add (key: 'K) (value: 'V) (table: Map<'K, 'V>) : Map<'K, 'V> when 'K : comparison = jsNative
+    let remove (key: 'K) (table: Map<'K, 'V>) : Map<'K, 'V> when 'K : comparison = jsNative
+    let tryFind (key: 'K) (table: Map<'K, 'V>) : 'V option when 'K : comparison = jsNative
+    let find (key: 'K) (table: Map<'K, 'V>) : 'V when 'K : comparison = jsNative
+    let containsKey (key: 'K) (table: Map<'K, 'V>) : bool when 'K : comparison = jsNative
+    let count (table: Map<'K, 'V>) : int = jsNative
+    let isEmpty (table: Map<'K, 'V>) : bool = jsNative
+    let toList (table: Map<'K, 'V>) : ('K * 'V) list = jsNative
+    let ofList (elements: ('K * 'V) list) : Map<'K, 'V> when 'K : comparison = jsNative
+    let map (mapping: 'K -> 'T -> 'U) (table: Map<'K, 'T>) : Map<'K, 'U> when 'K : comparison = jsNative
+    let filter (predicate: 'K -> 'V -> bool) (table: Map<'K, 'V>) : Map<'K, 'V> when 'K : comparison = jsNative
+    let fold (folder: 'S -> 'K -> 'V -> 'S) (state: 'S) (table: Map<'K, 'V>) : 'S when 'K : comparison = jsNative
+    let iter (action: 'K -> 'V -> unit) (table: Map<'K, 'V>) : unit when 'K : comparison = jsNative
+    let exists (predicate: 'K -> 'V -> bool) (table: Map<'K, 'V>) : bool when 'K : comparison = jsNative
+    let forall (predicate: 'K -> 'V -> bool) (table: Map<'K, 'V>) : bool when 'K : comparison = jsNative
+
+module Set =
+    let empty<'T when 'T : comparison> : Set<'T> = jsNative
+    let add (value: 'T) (set: Set<'T>) : Set<'T> when 'T : comparison = jsNative
+    let remove (value: 'T) (set: Set<'T>) : Set<'T> when 'T : comparison = jsNative
+    let contains (value: 'T) (set: Set<'T>) : bool when 'T : comparison = jsNative
+    let count (set: Set<'T>) : int when 'T : comparison = jsNative
+    let isEmpty (set: Set<'T>) : bool when 'T : comparison = jsNative
+    let toList (set: Set<'T>) : 'T list when 'T : comparison = jsNative
+    let ofList (elements: 'T list) : Set<'T> when 'T : comparison = jsNative
+    let union (set1: Set<'T>) (set2: Set<'T>) : Set<'T> when 'T : comparison = jsNative
+    let intersect (set1: Set<'T>) (set2: Set<'T>) : Set<'T> when 'T : comparison = jsNative
+    let difference (set1: Set<'T>) (set2: Set<'T>) : Set<'T> when 'T : comparison = jsNative
+    let map (mapping: 'T -> 'U) (set: Set<'T>) : Set<'U> when 'T : comparison and 'U : comparison = jsNative
+    let filter (predicate: 'T -> bool) (set: Set<'T>) : Set<'T> when 'T : comparison = jsNative
+    let fold (folder: 'S -> 'T -> 'S) (state: 'S) (set: Set<'T>) : 'S when 'T : comparison = jsNative
+    let iter (action: 'T -> unit) (set: Set<'T>) : unit when 'T : comparison = jsNative
+    let exists (predicate: 'T -> bool) (set: Set<'T>) : bool when 'T : comparison = jsNative
+    let forall (predicate: 'T -> bool) (set: Set<'T>) : bool when 'T : comparison = jsNative
+
+module List =
+    let empty<'T> : 'T list = jsNative
+    let isEmpty (xs: 'T list) : bool = jsNative
+    let length (xs: 'T list) : int = jsNative
+    let head (xs: 'T list) : 'T = jsNative
+    let tail (xs: 'T list) : 'T list = jsNative
+    let tryHead (xs: 'T list) : 'T option = jsNative
+    let tryLast (xs: 'T list) : 'T option = jsNative
+    let last (xs: 'T list) : 'T = jsNative
+    let item (i: int) (xs: 'T list) : 'T = jsNative
+    let tryItem (i: int) (xs: 'T list) : 'T option = jsNative
+    let rev (xs: 'T list) : 'T list = jsNative
+    let append (a: 'T list) (b: 'T list) : 'T list = jsNative
+    let concat (xs: 'T list list) : 'T list = jsNative
+    let map (f: 'a -> 'b) (xs: 'a list) : 'b list = jsNative
+    let mapi (f: int -> 'a -> 'b) (xs: 'a list) : 'b list = jsNative
+    let iter (f: 'a -> unit) (xs: 'a list) : unit = jsNative
+    let iteri (f: int -> 'a -> unit) (xs: 'a list) : unit = jsNative
+    let filter (f: 'a -> bool) (xs: 'a list) : 'a list = jsNative
+    let choose (f: 'a -> 'b option) (xs: 'a list) : 'b list = jsNative
+    let collect (f: 'a -> 'b list) (xs: 'a list) : 'b list = jsNative
+    let fold (f: 's -> 'a -> 's) (s: 's) (xs: 'a list) : 's = jsNative
+    let foldBack (f: 'a -> 's -> 's) (xs: 'a list) (s: 's) : 's = jsNative
+    let reduce (f: 'a -> 'a -> 'a) (xs: 'a list) : 'a = jsNative
+    let exists (f: 'a -> bool) (xs: 'a list) : bool = jsNative
+    let forall (f: 'a -> bool) (xs: 'a list) : bool = jsNative
+    let contains (x: 'a) (xs: 'a list) : bool when 'a : equality = jsNative
+    let find (f: 'a -> bool) (xs: 'a list) : 'a = jsNative
+    let tryFind (f: 'a -> bool) (xs: 'a list) : 'a option = jsNative
+    let tryFindIndex (f: 'a -> bool) (xs: 'a list) : int option = jsNative
+    let tryPick (f: 'a -> 'b option) (xs: 'a list) : 'b option = jsNative
+    let partition (f: 'a -> bool) (xs: 'a list) : 'a list * 'a list = jsNative
+    let zip (a: 'a list) (b: 'b list) : ('a * 'b) list = jsNative
+    let unzip (xs: ('a * 'b) list) : 'a list * 'b list = jsNative
+    let init (n: int) (f: int -> 'a) : 'a list = jsNative
+    let replicate (n: int) (x: 'a) : 'a list = jsNative
+    let take (n: int) (xs: 'a list) : 'a list = jsNative
+    let skip (n: int) (xs: 'a list) : 'a list = jsNative
+    let truncate (n: int) (xs: 'a list) : 'a list = jsNative
+    let sum (xs: 'a list) : 'a when 'a : numeric = jsNative
+    let sumBy (f: 'a -> 'b) (xs: 'a list) : 'b when 'b : numeric = jsNative
+    let max (xs: 'a list) : 'a when 'a : comparison = jsNative
+    let min (xs: 'a list) : 'a when 'a : comparison = jsNative
+    let sort (xs: 'a list) : 'a list when 'a : comparison = jsNative
+    let sortBy (f: 'a -> 'k) (xs: 'a list) : 'a list when 'k : comparison = jsNative
+    let sortDescending (xs: 'a list) : 'a list when 'a : comparison = jsNative
+    let sortWith (f: 'a -> 'a -> int) (xs: 'a list) : 'a list = jsNative
+    let distinct (xs: 'a list) : 'a list when 'a : equality = jsNative
+    let groupBy (f: 'a -> 'k) (xs: 'a list) : ('k * 'a list) list when 'k : equality = jsNative
+    let ofArray (xs: 'a array) : 'a list = jsNative
+    let toArray (xs: 'a list) : 'a array = jsNative
+    let singleton (x: 'a) : 'a list = jsNative
+    let indexed (xs: 'a list) : (int * 'a) list = jsNative
+    let except (excluded: 'a list) (xs: 'a list) : 'a list when 'a : equality = jsNative
+    let pairwise (xs: 'a list) : ('a * 'a) list = jsNative
+    let map2 (f: 'a -> 'b -> 'c) (xs: 'a list) (ys: 'b list) : 'c list = jsNative
+    let maxBy (f: 'a -> 'k) (xs: 'a list) : 'a when 'k : comparison = jsNative
+    let minBy (f: 'a -> 'k) (xs: 'a list) : 'a when 'k : comparison = jsNative
+    let sortByDescending (f: 'a -> 'k) (xs: 'a list) : 'a list when 'k : comparison = jsNative
+    let distinctBy (f: 'a -> 'k) (xs: 'a list) : 'a list when 'k : equality = jsNative
+    let splitAt (n: int) (xs: 'a list) : 'a list * 'a list = jsNative
+    let findIndex (f: 'a -> bool) (xs: 'a list) : int = jsNative
+    let average (xs: 'a list) : 'a when 'a : numeric = jsNative
+
+module Array =
+    let empty<'T> : 'T array = jsNative
+    let length (xs: 'T array) : int = jsNative
+    let isEmpty (xs: 'T array) : bool = jsNative
+    let map (f: 'a -> 'b) (xs: 'a array) : 'b array = jsNative
+    let mapi (f: int -> 'a -> 'b) (xs: 'a array) : 'b array = jsNative
+    let iter (f: 'a -> unit) (xs: 'a array) : unit = jsNative
+    let iteri (f: int -> 'a -> unit) (xs: 'a array) : unit = jsNative
+    let filter (f: 'a -> bool) (xs: 'a array) : 'a array = jsNative
+    let choose (f: 'a -> 'b option) (xs: 'a array) : 'b array = jsNative
+    let fold (f: 's -> 'a -> 's) (s: 's) (xs: 'a array) : 's = jsNative
+    let exists (f: 'a -> bool) (xs: 'a array) : bool = jsNative
+    let forall (f: 'a -> bool) (xs: 'a array) : bool = jsNative
+    let tryFind (f: 'a -> bool) (xs: 'a array) : 'a option = jsNative
+    let rev (xs: 'a array) : 'a array = jsNative
+    let append (a: 'a array) (b: 'a array) : 'a array = jsNative
+    let concat (xs: 'a array array) : 'a array = jsNative
+    let init (n: int) (f: int -> 'a) : 'a array = jsNative
+    let create (n: int) (x: 'a) : 'a array = jsNative
+    let ofList (xs: 'a list) : 'a array = jsNative
+    let toList (xs: 'a array) : 'a list = jsNative
+    let sum (xs: 'a array) : 'a when 'a : numeric = jsNative
+    let sort (xs: 'a array) : 'a array when 'a : comparison = jsNative
+    let sortBy (f: 'a -> 'k) (xs: 'a array) : 'a array when 'k : comparison = jsNative
+    let zip (a: 'a array) (b: 'b array) : ('a * 'b) array = jsNative
+    let take (n: int) (xs: 'a array) : 'a array = jsNative
+    let skip (n: int) (xs: 'a array) : 'a array = jsNative
+
+module Option =
+    let isSome (o: 'T option) : bool = jsNative
+    let isNone (o: 'T option) : bool = jsNative
+    let map (f: 'a -> 'b) (o: 'a option) : 'b option = jsNative
+    let bind (f: 'a -> 'b option) (o: 'a option) : 'b option = jsNative
+    let defaultValue (d: 'a) (o: 'a option) : 'a = jsNative
+    let defaultWith (f: unit -> 'a) (o: 'a option) : 'a = jsNative
+    let orElse (ifNone: 'a option) (o: 'a option) : 'a option = jsNative
+    let iter (f: 'a -> unit) (o: 'a option) : unit = jsNative
+    let filter (f: 'a -> bool) (o: 'a option) : 'a option = jsNative
+    let toList (o: 'a option) : 'a list = jsNative
+    let exists (f: 'a -> bool) (o: 'a option) : bool = jsNative
+    let get (o: 'a option) : 'a = jsNative
+
+module Result =
+    let map (f: 'a -> 'b) (r: Result<'a, 'e>) : Result<'b, 'e> = jsNative
+    let mapError (f: 'e -> 'f) (r: Result<'a, 'e>) : Result<'a, 'f> = jsNative
+    let bind (f: 'a -> Result<'b, 'e>) (r: Result<'a, 'e>) : Result<'b, 'e> = jsNative
+    let defaultValue (d: 'a) (r: Result<'a, 'e>) : 'a = jsNative
+    let isOk (r: Result<'a, 'e>) : bool = jsNative
+    let isError (r: Result<'a, 'e>) : bool = jsNative
+
+module String =
+    let length (s: string) : int = jsNative
+    let concat (sep: string) (xs: string list) : string = jsNative
+    let replicate (n: int) (s: string) : string = jsNative
+    let forall (f: char -> bool) (s: string) : bool = jsNative
+    let exists (f: char -> bool) (s: string) : bool = jsNative
+    let map (f: char -> char) (s: string) : string = jsNative
+    let filter (f: char -> bool) (s: string) : string = jsNative

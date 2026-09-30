@@ -1,0 +1,11 @@
+start
+after start
+sum 30
+ok 5
+error div by zero
+step 1
+step 2
+step 3
+looped 3
+promise 13
+done

@@ -1,0 +1,2 @@
+BROWSER: FileList Event AnimationEvent FocusEvent File MouseEvent CompositionEvent ClipboardEvent DragEvent UIEvent PointerEvent KeyboardEvent TouchEvent TransitionEvent WheelEvent Element
+OPAQUE: ICssUnit
