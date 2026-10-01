@@ -339,6 +339,29 @@ impl Driver {
             .collect()
     }
 
+    /// Compiled modules are served and written as `/<Module>.js`, next to the project's own files (the root and
+    /// `public/`): a JavaScript file with a module's name there would be shadowed by it. Names that differ only in case
+    /// count, as they are one file on macOS and Windows. Same shape as `deps_diagnostics`.
+    pub fn output_collisions(&self, root: &Path) -> Vec<(Option<usize>, Diagnostic)> {
+        let mut out = Vec::new();
+        for dir in [root.to_path_buf(), root.join("public")] {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let lower = name.to_lowercase();
+                let Some(stem) = lower.strip_suffix(".js") else { continue };
+                let Some(f) = self.files.iter().find(|f| f.stem.to_lowercase() == stem) else { continue };
+                if e.path().is_dir() {
+                    continue;
+                }
+                let file = e.path().strip_prefix(root).map(|p| p.display().to_string()).unwrap_or(name);
+                let msg = format!("The module `{}` ({}) is compiled to `/{}.js`, but the project also has the file `{}`, which a page loads from the same place.", f.stem, f.display, f.stem, file);
+                out.push((None, Diagnostic::error("project", "FILE NAME COLLISION", Default::default(), msg).hint("Rename one of the two files.")));
+            }
+        }
+        out
+    }
+
     /// Render diagnostics from `deps_diagnostics` for the terminal.
     pub fn render_deps(&self, ds: &[(Option<usize>, Diagnostic)], color: bool) -> String {
         let mut out = String::new();

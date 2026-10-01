@@ -84,7 +84,7 @@ fn examples_compile() {
 #[test]
 fn build_minifies_examples() {
     let tmp = std::env::temp_dir().join(format!("elc-build-test-{}", std::process::id()));
-    for ex in ["counter", "interop"] {
+    for ex in ["counter", "interop", "todo"] {
         let dir = root().join("examples").join(ex);
         if !dir.join("node_modules").join("react").is_dir() {
             eprintln!("skipped {}: its npm packages are not installed", ex);
@@ -95,21 +95,29 @@ fn build_minifies_examples() {
             let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
             assert!(res.status.success(), "building example {} failed:\n{}", ex, combined);
         };
-        let names = |d: PathBuf| {
-            let mut v: Vec<String> = std::fs::read_dir(d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        // the modules are written next to index.html: the page loads /App.js
+        let scripts = |d: &Path| {
+            let mut v: Vec<String> = std::fs::read_dir(d).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".js")).collect();
             v.sort();
             v
         };
         let out = tmp.join(ex);
         build(&out, &["--no-minify"]);
-        let plain = std::fs::read_to_string(out.join("m/App.js")).unwrap();
+        let plain = std::fs::read_to_string(out.join("App.js")).unwrap();
         assert!(plain.contains("\"/_elc/runtime.js\""), "{}: the unbundled module imports the runtime", ex);
         assert!(out.join("_elc/core.js").is_file(), "{}: the unbundled build ships the runtime", ex);
+        assert!(!out.join("m").exists(), "{}: there is no m/ directory", ex);
+        if ex == "todo" {
+            assert!(plain.contains("from \"/Types.js\";"), "todo: modules import each other from the root");
+            assert_eq!(scripts(&out), vec!["App.js", "Types.js"], "todo: one file per module");
+        }
 
         // same directory: the unbundled files must not be left behind
         build(&out, &[]);
-        let min = std::fs::read_to_string(out.join("m/App.js")).unwrap();
-        assert_eq!(names(out.join("m")), vec!["App.js"], "{}: one bundled module", ex);
+        let min = std::fs::read_to_string(out.join("App.js")).unwrap();
+        let local: &[&str] = if ex == "interop" { &["App.js", "greet.js"] } else { &["App.js"] };
+        assert_eq!(scripts(&out), local, "{}: one bundled module (next to the project's own files)", ex);
+        assert!(!out.join("m").exists() && !out.join("_elc/chunks").exists(), "{}: nothing is split off", ex);
         assert!(!out.join("_elc/core.js").exists(), "{}: the runtime is bundled, not copied", ex);
         assert!(!min.contains("/_elc/runtime.js") && !min.contains("/_elc/react.js"), "{}: the runtime is inlined", ex);
         assert!(min.contains("\"/_elc/npm/react.js\""), "{}: npm packages stay in their own pre-bundled modules", ex);
@@ -133,7 +141,7 @@ fn build_minifies_without_node_modules() {
     let res = elc().arg("build").arg(&tmp).arg("--out").arg(tmp.join("dist")).env("PATH", "").output().unwrap();
     let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
     assert!(res.status.success(), "the build failed:\n{}", combined);
-    let min = std::fs::read_to_string(tmp.join("dist/m/App.js")).unwrap();
+    let min = std::fs::read_to_string(tmp.join("dist/App.js")).unwrap();
     assert!(!min.contains("/_elc/") && min.lines().count() <= 2, "one minified module with the runtime inlined:\n{}", min);
     assert!(!tmp.join("dist/_elc/core.js").exists() && !tmp.join("dist/_elc/npm").exists(), "nothing else is shipped");
 
@@ -142,5 +150,14 @@ fn build_minifies_without_node_modules() {
     let res = elc().arg("build").arg(&tmp).arg("--out").arg(tmp.join("dist")).env("PATH", "").output().unwrap();
     let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
     assert!(!res.status.success() && combined.contains("BUNDLING FAILED") && combined.contains("missing.js"), "expected a bundling error:\n{}", combined);
+
+    // a project file that a compiled module would shadow (/App.js; app.js is the same file on macOS and Windows)
+    std::fs::write(tmp.join("src/App.fs"), "module App\n\nprintfn \"%d\" 1\n").unwrap();
+    std::fs::write(tmp.join("app.js"), "export const x = 1;\n").unwrap();
+    for extra in [&["--no-minify"][..], &[]] {
+        let res = elc().arg("build").arg(&tmp).arg("--out").arg(tmp.join("dist")).args(extra).env("PATH", "").output().unwrap();
+        let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
+        assert!(!res.status.success() && combined.contains("FILE NAME COLLISION") && combined.contains("app.js"), "expected a collision error:\n{}", combined);
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }

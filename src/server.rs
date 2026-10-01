@@ -76,12 +76,14 @@ fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload
         }
     }
     let mut text = driver.render_all(&res, true);
-    // npm packages (and React, for Feliz/Elmish) are pre-bundled with Rolldown; cached until they change
+    // problems of the project as a whole: a file that clashes with a compiled module, then the npm packages
+    // (and React, for Feliz/Elmish), which are pre-bundled with Rolldown and cached until they change
     let mut deps: Option<crate::deps::DepsOut> = None;
-    let mut deps_failed = 0;
+    let mut extra: Vec<(Option<usize>, diag::Diagnostic)> = Vec::new();
     if res.ok && read_errors.is_empty() {
+        extra = driver.output_collisions(&proj.root);
         let reqs = Driver::npm_requirements(&res);
-        if !reqs.is_empty() {
+        if extra.is_empty() && !reqs.is_empty() {
             let t1 = Instant::now();
             match crate::deps::ensure(&proj.root, &reqs, crate::deps::Mode::Dev) {
                 Ok(o) => {
@@ -90,23 +92,21 @@ fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload
                     }
                     deps = Some(o);
                 }
-                Err(errs) => {
-                    let ds = driver.deps_diagnostics(&errs);
-                    for (fi, d) in &ds {
-                        match fi.and_then(|i| driver.files.get(i)) {
-                            Some(f) => {
-                                let sf = SourceFile { path: &f.display, text: &f.text, index: f.line_index() };
-                                all.push(diag::to_json(d, Some(&sf)));
-                            }
-                            None => all.push(diag::to_json(d, None)),
-                        }
-                    }
-                    text.push_str(&driver.render_deps(&ds, true));
-                    deps_failed = ds.len();
-                }
+                Err(errs) => extra = driver.deps_diagnostics(&errs),
             }
         }
     }
+    for (fi, d) in &extra {
+        match fi.and_then(|i| driver.files.get(i)) {
+            Some(f) => {
+                let sf = SourceFile { path: &f.display, text: &f.text, index: f.line_index() };
+                all.push(diag::to_json(d, Some(&sf)));
+            }
+            None => all.push(diag::to_json(d, None)),
+        }
+    }
+    text.push_str(&driver.render_deps(&extra, true));
+    let deps_failed = extra.len();
     let mut st = shared.lock().unwrap();
     st.version += 1;
     st.root = proj.root.clone();
@@ -135,7 +135,7 @@ fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload
             if let Some(js) = &o.js {
                 let mut js = js.clone();
                 for (stem, v) in &vers {
-                    js = js.replace(&format!("\"/m/{}.js\"", stem), &format!("\"/m/{}.js?v={}\"", stem, v));
+                    js = js.replace(&format!(" from \"/{}.js\";\n", stem), &format!(" from \"/{}.js?v={}\";\n", stem, v));
                 }
                 let h = hash_str(&js);
                 let ver = match st.mod_vers.get(&f.stem) {
@@ -150,7 +150,7 @@ fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload
         st.mod_vers = new_vers;
         let hot = !reload && st.types_hash == Some(res.types_hash);
         st.types_hash = Some(res.types_hash);
-        let entry_url = format!("/m/{}.js?v={}", st.entry, vers.get(&st.entry).cloned().unwrap_or_default());
+        let entry_url = format!("/{}.js?v={}", st.entry, vers.get(&st.entry).cloned().unwrap_or_default());
         st.status = json!({"type": "ok", "version": st.version, "entryUrl": entry_url, "hot": hot, "reload": reload, "warnings": all});
     } else {
         st.status = json!({"type": "error", "version": st.version, "diagnostics": all});
@@ -296,19 +296,11 @@ fn handle(mut stream: TcpStream, shared: Shared) {
         }
         return;
     }
-    if let Some(name) = path.strip_prefix("/m/") {
-        let stem = name.trim_end_matches(".js");
-        match st.modules.get(stem) {
-            Some(js) => {
-                let js = js.clone();
-                drop(st);
-                respond(&mut stream, "200 OK", "text/javascript; charset=utf-8", js.as_bytes());
-            }
-            None => {
-                drop(st);
-                respond(&mut stream, "404 Not Found", "text/plain", b"module not found");
-            }
-        }
+    // compiled modules are served from the root: /<Module>.js
+    if let Some(js) = path.strip_prefix('/').and_then(|name| name.strip_suffix(".js")).and_then(|stem| st.modules.get(stem)) {
+        let js = js.clone();
+        drop(st);
+        respond(&mut stream, "200 OK", "text/javascript; charset=utf-8", js.as_bytes());
         return;
     }
     // index & static files from the project root
@@ -430,7 +422,13 @@ pub fn run(dir: PathBuf, port: u16) {
                                     code = true;
                                     reload = true;
                                 }
-                                "css" | "js" | "mjs" | "json" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "ico" | "woff2" => reload = true,
+                                "js" => {
+                                    reload = true;
+                                    // named like a compiled module (/<Module>.js): the build reports or clears the collision
+                                    let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+                                    code |= driver.files.iter().any(|f| f.stem.to_lowercase() == stem);
+                                }
+                                "css" | "mjs" | "json" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "ico" | "woff2" => reload = true,
                                 _ => {}
                             }
                         }

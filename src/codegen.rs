@@ -377,7 +377,7 @@ impl<'a> Codegen<'a> {
             out.push_str("import * as $R from \"/_elc/react.js\";\n");
         }
         for (f, alias) in &self.file_imports {
-            out.push_str(&format!("import * as {} from \"/m/{}.js\";\n", alias, self.stems[(*f - self.base) as usize]));
+            out.push_str(&format!("import * as {} from \"/{}.js\";\n", alias, self.stems[(*f - self.base) as usize]));
         }
         for l in &self.extra_imports {
             out.push_str(l);

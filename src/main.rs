@@ -98,6 +98,12 @@ fn main() {
                 eprintln!("{} error(s); nothing written", res.errors);
                 std::process::exit(1);
             }
+            let clashes = d.output_collisions(&proj.root);
+            if !clashes.is_empty() {
+                print!("{}", d.render_deps(&clashes, true));
+                eprintln!("{} error(s); nothing written", clashes.len());
+                std::process::exit(1);
+            }
             // npm packages (and React, for Feliz/Elmish) are pre-bundled with Rolldown
             let reqs = driver::Driver::npm_requirements(&res);
             let deps = if reqs.is_empty() {
@@ -129,18 +135,21 @@ fn main() {
             } else {
                 None
             };
-            // m/ and the runtime files are elc's own output: drop what an earlier build (of either kind) left there
-            let _ = std::fs::remove_dir_all(out.join("m"));
+            // the modules and the runtime files are elc's own output: drop what an earlier build (of either kind) left there
+            for f in &d.files {
+                let _ = std::fs::remove_file(out.join(format!("{}.js", f.stem)));
+            }
+            let _ = std::fs::remove_dir_all(out.join("_elc").join("chunks"));
             for (name, _) in assets::RUNTIME_FILES {
                 let _ = std::fs::remove_file(out.join("_elc").join(name));
             }
-            std::fs::create_dir_all(out.join("m")).unwrap();
+            std::fs::create_dir_all(&out).unwrap();
             match &app {
-                Some(a) => copy_dir(&a.dir.join("m"), &out.join("m")),
+                Some(a) => copy_dir(&a.dir, &out),
                 None => {
                     std::fs::create_dir_all(out.join("_elc")).unwrap();
                     for (f, o) in d.files.iter().zip(res.outputs.iter()) {
-                        std::fs::write(out.join("m").join(format!("{}.js", f.stem)), o.js.as_ref().unwrap()).unwrap();
+                        std::fs::write(out.join(format!("{}.js", f.stem)), o.js.as_ref().unwrap()).unwrap();
                     }
                     for (name, text) in assets::RUNTIME_FILES {
                         std::fs::write(out.join("_elc").join(name), text).unwrap();
@@ -158,7 +167,7 @@ fn main() {
             let html = assets::inject_css_links(&html, deps.as_ref().map_or(&[][..], |dp| &dp.css[..]));
             std::fs::write(out.join("index.html"), html).unwrap();
             match &app {
-                Some(a) => eprintln!("wrote {} module(s) as m/{}.js ({:.1} kB, minified) to {}", d.files.len(), entry, a.bytes as f64 / 1000.0, out.display()),
+                Some(a) => eprintln!("wrote {} module(s) as {}.js ({:.1} kB, minified) to {}", d.files.len(), entry, a.bytes as f64 / 1000.0, out.display()),
                 None => eprintln!("wrote {} file(s) to {}", d.files.len(), out.display()),
             }
         }
@@ -183,7 +192,7 @@ fn main() {
     }
 }
 
-/// Copy a directory tree (the npm bundle) without its bookkeeping files.
+/// Copy a directory tree (the npm bundle, the app bundle) without its bookkeeping files.
 fn copy_dir(src: &std::path::Path, dest: &std::path::Path) {
     let Ok(rd) = std::fs::read_dir(src) else { return };
     let _ = std::fs::create_dir_all(dest);

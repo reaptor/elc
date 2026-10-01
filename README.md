@@ -112,10 +112,13 @@ packages import (and `importSideEffects "pkg/styles.css"`) are copied next to it
 does the same with production React, minified. Missing packages and exports are reported like compile errors, at the
 string in your F# source that names them.
 
-**Production build.** `elc build` runs Rolldown once more over the compiled modules and elc's runtime: `dist/m/<Entry>.js`
-is a single minified, tree-shaken module (local `.js` files that you `[<Import>]` are bundled in), next to the npm
-bundle in `dist/_elc/npm/` and your static files. `elc build --no-minify` writes one readable module per F# file plus
-the runtime instead. Packages installed with bun, npm, pnpm or yarn work (`node_modules` layouts; not Yarn PnP).
+**Production build.** `elc build` runs Rolldown once more over the compiled modules and elc's runtime:
+`dist/<Entry>.js` (the page's `<script type="module" src="/App.js">`) is a single minified, tree-shaken module (local
+`.js` files that you `[<Import>]` are bundled in), next to the npm bundle in `dist/_elc/npm/` and your static files.
+`elc build --no-minify` writes one readable module per F# file (`dist/<Module>.js`) plus the runtime instead. Compiled
+modules live at the root of the site, next to your own files, so a project file named like a module (`App.js` beside
+`App.fs`'s output) is reported as an error. Packages installed with bun, npm, pnpm or yarn work (`node_modules`
+layouts; not Yarn PnP).
 
 ## Errors
 

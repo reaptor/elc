@@ -379,13 +379,13 @@ fn bundle_errors(failures: &[String], reqs: &Requirements, title: &'static str, 
 
 /// The minified production bundle of the compiled modules (`elc build`).
 pub struct AppBundle {
-    /// Holds `m/<entry>.js` (and `m/chunks/`), to be copied into the output directory.
+    /// Holds `<entry>.js` (and `_elc/chunks/`), to be copied into the output directory.
     pub dir: PathBuf,
-    /// Size of `m/<entry>.js`.
+    /// Size of `<entry>.js`.
     pub bytes: u64,
 }
 
-/// Bundle the compiled modules (`(stem, js)`) and the elc runtime into one minified `m/<entry>.js` with Rolldown.
+/// Bundle the compiled modules (`(stem, js)`) and the elc runtime into one minified `<entry>.js` with Rolldown.
 /// The pre-bundled npm stubs (`/_elc/npm/*`, see `ensure`) stay external; local JS modules that `[<Import>]`s name
 /// are bundled in.
 pub fn bundle_app(root: &Path, modules: &[(&str, &str)], entry: &str) -> Result<AppBundle, Vec<DepsError>> {
@@ -395,21 +395,21 @@ pub fn bundle_app(root: &Path, modules: &[(&str, &str)], entry: &str) -> Result<
     let io = |e: std::io::Error| vec![DepsError::new("CANNOT WRITE", format!("I could not write to {}: {}", src.display(), e))];
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&out);
-    std::fs::create_dir_all(src.join("m")).map_err(io)?;
     std::fs::create_dir_all(src.join("_elc")).map_err(io)?;
     for (stem, js) in modules {
-        std::fs::write(src.join("m").join(format!("{}.js", stem)), js).map_err(io)?;
+        std::fs::write(src.join(format!("{}.js", stem)), js).map_err(io)?;
     }
     // client.js is the dev overlay
     for (name, text) in crate::assets::RUNTIME_FILES.iter().filter(|(n, _)| *n != "client.js") {
         std::fs::write(src.join("_elc").join(name), text).map_err(io)?;
     }
     let url_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    bundler::bundle_app(&url_path(root), &url_path(&src), entry, &url_path(&out))
+    let stems: Vec<&str> = modules.iter().map(|(stem, _)| *stem).collect();
+    bundler::bundle_app(&url_path(root), &url_path(&src), &stems, entry, &url_path(&out))
         .map_err(|failures| bundle_errors(&failures, &Requirements::default(), "BUNDLING FAILED", "the compiled modules"))?;
-    let bytes = match std::fs::metadata(out.join("m").join(format!("{}.js", entry))) {
+    let bytes = match std::fs::metadata(out.join(format!("{}.js", entry))) {
         Ok(m) => m.len(),
-        Err(e) => return Err(vec![DepsError::new("BUNDLING FAILED", format!("Rolldown did not write m/{}.js: {}", entry, e))]),
+        Err(e) => return Err(vec![DepsError::new("BUNDLING FAILED", format!("Rolldown did not write {}.js: {}", entry, e))]),
     };
     Ok(AppBundle { dir: out, bytes })
 }

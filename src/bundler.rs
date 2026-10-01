@@ -130,11 +130,13 @@ pub fn bundle_npm(root: &Path, inputs: &[(String, String)], out: &Path, prod: bo
     Ok(std::mem::take(&mut *found.lock().unwrap()))
 }
 
-/// Compiled modules import by URL: /m/<Module>.js, /_elc/<runtime>.js, and project files by their root-absolute path.
+/// Compiled modules import by URL: /<Module>.js, /_elc/<runtime>.js, and project files by their root-absolute path.
 #[derive(Debug)]
 struct AppPlugin {
     root: String,
     stage: String,
+    /// URLs of the compiled modules (`/<Module>.js`), which are staged, not project files
+    modules: HashSet<String>,
 }
 
 impl Plugin for AppPlugin {
@@ -152,7 +154,7 @@ impl Plugin for AppPlugin {
         if id.strip_prefix(self.root.as_str()).is_some_and(|rest| rest.starts_with('/')) {
             return Ok(None);
         }
-        if id.starts_with("/m/") || id.starts_with("/_elc/") {
+        if id.starts_with("/_elc/") || self.modules.contains(id) {
             return Ok(Some(HookResolveIdOutput::from_id(format!("{}{}", self.stage, id))));
         }
         if id.starts_with('/') {
@@ -179,22 +181,24 @@ fn external(id: &str, _importer: Option<&str>, is_resolved: bool) -> Pin<Box<dyn
     Box::pin(async move { Ok(external) })
 }
 
-/// Bundle and minify `<stage>/m/<entry>.js` and what it imports into `<out>/m/<entry>.js`. `root`, `stage` and `out`
-/// are absolute paths written with `/`.
-pub fn bundle_app(root: &str, stage: &str, entry: &str, out: &str) -> Result<(), Vec<String>> {
+/// Bundle and minify `<stage>/<entry>.js` and what it imports into `<out>/<entry>.js` (code that is split off goes to
+/// `<out>/_elc/chunks/`). `modules` are the stems of the compiled modules staged as `<stage>/<stem>.js`; `root`, `stage`
+/// and `out` are absolute paths written with `/`.
+pub fn bundle_app(root: &str, stage: &str, modules: &[&str], entry: &str, out: &str) -> Result<(), Vec<String>> {
     let options = BundlerOptions {
-        input: Some(vec![InputItem { name: Some(entry.to_string()), import: format!("{}/m/{}.js", stage, entry) }]),
+        input: Some(vec![InputItem { name: Some(entry.to_string()), import: format!("{}/{}.js", stage, entry) }]),
         cwd: Some(root.into()),
         platform: Some(Platform::Browser),
         format: Some(OutputFormat::Esm),
         external: Some(IsExternal::Fn(Some(Arc::new(external)))),
         dir: Some(out.to_string()),
-        entry_filenames: Some("m/[name].js".to_string().into()),
-        chunk_filenames: Some("m/chunks/[name]-[hash].js".to_string().into()),
+        entry_filenames: Some("[name].js".to_string().into()),
+        chunk_filenames: Some("_elc/chunks/[name]-[hash].js".to_string().into()),
         minify: Some(RawMinifyOptions::Bool(true)),
         ..Default::default()
     };
-    run(Path::new(root), options, vec![Plugin::new_shared(AppPlugin { root: root.to_string(), stage: stage.to_string() })])
+    let modules = modules.iter().map(|stem| format!("/{}.js", stem)).collect();
+    run(Path::new(root), options, vec![Plugin::new_shared(AppPlugin { root: root.to_string(), stage: stage.to_string(), modules })])
 }
 
 #[cfg(test)]
@@ -211,7 +215,7 @@ mod tests {
         for id in ["/_elc/npm/react.js", "https://esm.sh/x", "data:text/javascript,1", "node:fs", "lodash", "@scope/pkg/sub"] {
             assert!(is_external(id, false), "{} stays an import", id);
         }
-        for id in ["/m/App.js", "/_elc/runtime.js", "/greet.js", "./feliz.js", "../x.js"] {
+        for id in ["/App.js", "/_elc/runtime.js", "/greet.js", "./feliz.js", "../x.js"] {
             assert!(!is_external(id, false), "{} is bundled", id);
         }
         assert!(!is_external("lodash", true), "only specifiers as written are checked");

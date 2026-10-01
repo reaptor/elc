@@ -90,11 +90,12 @@ examples/                   counter, todo, interop, colorpicker (npm react-color
    imports, package.json, lockfiles, `bundler::VERSION` and mode are unchanged). Errors point at the string literal
    naming the package/export (`Driver::locate_literal`).
 6. `elc build` (src/main.rs): after the npm step, `deps::bundle_app` stages the compiled modules + runtime files in
-   `.elc/build-src/` and runs Rolldown again (`minify: true`; `/_elc/npm/*`, URLs and bare specifiers external; `/m/`,
-   `/_elc/` and root-absolute local JS resolved by `AppPlugin`) -> one `dist/m/<Entry>.js`, so the page's
-   `<script src="/m/<Entry>.js">` is unchanged. `--no-minify` writes the modules + runtime files unbundled instead.
+   `.elc/build-src/` and runs Rolldown again (`minify: true`; `/_elc/npm/*`, URLs and bare specifiers external; the
+   modules' `/<Module>.js`, `/_elc/` and root-absolute local JS resolved by `AppPlugin`) -> one `dist/<Entry>.js` (split
+   code would go to `dist/_elc/chunks/`), so the page's `<script src="/<Entry>.js">` is the same in dev and build.
+   `--no-minify` writes the modules (`dist/<Module>.js`) + runtime files unbundled instead.
 7. Dev server: SSE `/_elc/events` + `/_elc/status` JSON (`ok` with `entryUrl`/`hot`/`reload`, or `error` with diagnostics);
-   modules are served with content-hash-versioned imports (`/m/X.js?v=…`); client dynamic-imports the new entry and
+   modules are served from the root with content-hash-versioned imports (`/X.js?v=…`); client dynamic-imports the new entry and
    `Program.run` swaps update/view keeping the model (`hot:"swap"`) or restarts (`"restart"`, when type declarations
    changed); a changed npm bundle forces `reload` (never two React instances in one page).
 
@@ -241,4 +242,9 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
 - `mod bundler`, not `mod rolldown`: a module named like the crate makes `use rolldown::…` ambiguous in main.rs.
 - The signature hash of a binding includes its JsRef, so changing an `[<Import>]`/`[<ReactComponent>]` path recompiles
   the files that use it.
+- Compiled modules have no URL prefix (the user asked for `/App.js` instead of `/m/App.js`): `/<Module>.js` in the dev
+  server, `dist/<Module>.js` in the build, `/_elc/` stays elc's namespace (runtime, npm bundle, `chunks/`). They share
+  the root with the project's static files, so `Driver::output_collisions` reports `FILE NAME COLLISION` for a root or
+  `public/` `.js` file named like a module (ignoring case: macOS/Windows), in `elc dev` and `elc build`. The dev server
+  versions imports by rewriting the exact line ` from "/<Module>.js";`.
 - Memory notes for this project also exist in `/Users/klofberg/.claude/projects/-Users-klofberg-Projects-elc/memory/`.

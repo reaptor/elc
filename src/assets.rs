@@ -12,7 +12,7 @@ pub const RUNTIME_FILES: &[(&str, &str)] = &[
 pub fn default_index_html(entry: &str, dev: bool) -> String {
     let client = if dev { "\n    <script type=\"module\" src=\"/_elc/client.js\"></script>" } else { "" };
     format!(
-        "<!doctype html>\n<html>\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <title>elc app</title>\n  </head>\n  <body>\n    <div id=\"root\"></div>{}\n    <script type=\"module\" src=\"/m/{}.js\"></script>\n  </body>\n</html>\n",
+        "<!doctype html>\n<html>\n  <head>\n    <meta charset=\"utf-8\" />\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <title>elc app</title>\n  </head>\n  <body>\n    <div id=\"root\"></div>{}\n    <script type=\"module\" src=\"/{}.js\"></script>\n  </body>\n</html>\n",
         client, entry
     )
 }
