@@ -70,7 +70,7 @@ fn semantic_cases_compile() {
 
 #[test]
 fn examples_compile() {
-    for ex in ["counter", "todo", "interop"] {
+    for ex in ["counter", "todo", "interop", "colorpicker"] {
         let dir = root().join("examples").join(ex);
         let out = elc().arg("check").arg(&dir).output().unwrap();
         let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));

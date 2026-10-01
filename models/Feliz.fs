@@ -11,6 +11,12 @@ type ReactElement = class end
 type IReactProperty = class end
 type IStyleAttribute = class end
 
+/// Placeholder body of an imported component binding: `[<ReactComponent("Name", "package")>] static member X (...) : ReactElement = React.Imported()`.
+/// Hooks and the rest of Feliz's React API are not modelled (NOT SUPPORTED IN ELC).
+[<Erase>]
+type React =
+    static member Imported () : ReactElement = jsNative
+
 [<Erase>]
 type Html =
     [<LowPriority>]
@@ -947,12 +953,13 @@ type prop =
     static member onCancel (handler: (Event -> unit)) : IReactProperty = jsNative
     [<CompiledName("onChangeEvent")>]
     static member onChange (handler: (Event -> unit)) : IReactProperty = jsNative
-    [<CompiledName("onChangeint")>]
+    [<CompiledName("onChangeInt")>]
     static member onChange (handler: (int -> unit)) : IReactProperty = jsNative
     [<CompiledName("onChangeFloat")>]
     static member onChange (handler: (float -> unit)) : IReactProperty = jsNative
     [<CompiledName("onChangeBool")>]
     static member onChange (handler: (bool -> unit)) : IReactProperty = jsNative
+    [<CompiledName("onChangeFileList")>]
     static member onChange (handler: (File list -> unit)) : IReactProperty = jsNative
     [<CompiledName("onChangeFile")>]
     static member onChange (handler: (File -> unit)) : IReactProperty = jsNative

@@ -1,6 +1,10 @@
 // Elmish-compatible program loop + Cmd module. Cmd = F# list of Sub; Sub = dispatch => void.
+// The view is rendered with React: createRoot is injected by runtime/react.js (setCreateRoot), so tests can use a fake.
 import { listToArray, listOfArray } from "./core.js";
-import { mount } from "./vdom.js";
+
+let createRoot = null;
+/** Install react-dom's createRoot. */
+export function setCreateRoot(f) { createRoot = f; }
 
 const logErr = (e, what) => console.error(what || "elc:", e);
 
@@ -49,9 +53,20 @@ export const currentProgram = () => current;
 
 const scheduleFn = f => (typeof requestAnimationFrame === "function" ? requestAnimationFrame(f) : setTimeout(f, 0));
 
+// mount point: the Program.withReactBatched/withReactSynchronous id, else #root, else a new <div> (React warns about body)
 function findContainer(id) {
   const doc = globalThis.document;
-  return (id && doc.getElementById(id)) || doc.getElementById("root") || doc.body;
+  const el = (id && doc.getElementById(id)) || doc.getElementById("root");
+  if (el) return el;
+  const div = doc.createElement("div");
+  doc.body.appendChild(div);
+  return div;
+}
+
+function mount(container) {
+  if (createRoot === null) throw new Error("elc: React is not loaded (runtime/react.js was not imported)");
+  const root = createRoot(container, { onUncaughtError: (e) => logErr(e, "elc: error while rendering") });
+  return { render: el => root.render(el), unmount: () => root.unmount() };
 }
 
 function start(program) {
@@ -101,7 +116,7 @@ function start(program) {
   const self = current = {
     getModel: () => model,
     dispatch,
-    stop() { dead = true; if (current === self) current = null; if (typeof window !== "undefined" && window.__elc_program === self) window.__elc_program = null; },
+    stop() { dead = true; view.unmount(); if (current === self) current = null; if (typeof window !== "undefined" && window.__elc_program === self) window.__elc_program = null; },
     // hot swap: keep the model, use new update/view (and init for `restart`)
     replace(newInit, newUpdate, newView) { init = newInit; update = newUpdate; viewFn = newView; render(); },
     restart() { const r = init(undefined); model = r[0]; render(); exec(r[1]); },

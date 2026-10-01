@@ -916,20 +916,31 @@ impl<'a> Parser<'a> {
             }
             Tok::LBraceBar => {
                 self.advance();
+                // fields are separated by `;` or by a new line at the same column (like record declarations)
+                self.push_ctx(true);
                 let mut fields = Vec::new();
-                loop {
-                    if matches!(self.kind(), Tok::BarRBrace) {
+                let r: PResult<()> = (|| {
+                    loop {
+                        if matches!(self.kind(), Tok::BarRBrace) {
+                            break;
+                        }
+                        let n = self.ident("a field name")?;
+                        self.expect_tok(Tok::Colon, "`:`")?;
+                        let ty = self.parse_type()?;
+                        fields.push((n, ty));
+                        if matches!(self.kind(), Tok::Semi) {
+                            self.advance();
+                            continue;
+                        }
+                        if self.at_new_item() {
+                            continue;
+                        }
                         break;
                     }
-                    let n = self.ident("a field name")?;
-                    self.expect_tok(Tok::Colon, "`:`")?;
-                    let ty = self.parse_type()?;
-                    fields.push((n, ty));
-                    if !matches!(self.kind(), Tok::Semi) {
-                        break;
-                    }
-                    self.advance();
-                }
+                    Ok(())
+                })();
+                self.pop_ctx();
+                r?;
                 self.expect_tok(Tok::BarRBrace, "`|}`")?;
                 Ok(TypeExpr { kind: TypeExprKind::Anon(fields), span: Span::new(start, self.prev_hi()) })
             }

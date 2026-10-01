@@ -10,6 +10,12 @@ export const c3 = f => a => b => c => f(a, b, c);
 export const c4 = f => a => b => c => d => f(a, b, c, d);
 export const c5 = f => a => b => c => d => e => f(a, b, c, d, e);
 
+// uncurry: F# function values are curried; JS callbacks (props of imported React components) take n arguments
+export const u2 = f => (a, b) => f(a)(b);
+export const u3 = f => (a, b, c) => f(a)(b)(c);
+export const u4 = f => (a, b, c, d) => f(a)(b)(c)(d);
+export const u5 = f => (a, b, c, d, e) => f(a)(b)(c)(d)(e);
+
 export const None = Object.freeze({ $: 0 });
 export const some = x => ({ $: 1, _0: x });
 const isSome = o => o.$ === 1;
@@ -472,6 +478,24 @@ const Set_ = {
   iter: (f, s) => { for (const x of s.e) f(x); },
   exists: (f, s) => s.e.some(x => f(x)),
   forall: (f, s) => s.e.every(x => f(x)),
+};
+
+// ---------------------------------------------------------------- JS interop (Fable.Core)
+// Fable erases options at the JS boundary: Some x -> x, None -> undefined.
+export const optErase = o => (o != null && o.$ === 1 ? o._0 : undefined);
+/** `importSideEffects "./x.css"`: add the stylesheet once. */
+export function importCss(url) {
+  const doc = globalThis.document;
+  if (!doc || [...doc.querySelectorAll("link[data-elc-css]")].some(l => l.getAttribute("data-elc-css") === url)) return;
+  const link = doc.createElement("link");
+  link.setAttribute("rel", "stylesheet");
+  link.setAttribute("href", url);
+  link.setAttribute("data-elc-css", url);
+  doc.head.appendChild(link);
+}
+export const JsInterop = {
+  /** `createObj [ "a" ==> 1 ]`: an F# list of (key, value) pairs -> a plain object. */
+  createObj(kvs) { const o = {}; for (let l = kvs; l != null; l = l.t) o[l.h[0]] = l.h[1]; return o; },
 };
 
 export { Map_ as Map, Set_ as Set, List_ as List, Array_ as Array, Option_ as Option, Result_ as Result, String_ as String, Async_ as Async, Promise_ as Promise };

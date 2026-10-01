@@ -471,6 +471,14 @@ impl<'g> Checker<'g> {
         match self.resolve_path(path, e.span) {
             None => {}
             Some(Found::Value(res, scheme, consumed)) => {
+                if let Res::Value(info) = &res {
+                    if consumed == path.parts.len() {
+                        if matches!(info.js, JsRef::Component { .. }) {
+                            self.component_not_called(e.span, &path.dotted());
+                        }
+                        self.check_import_args(&info.js, &path.dotted(), &[], e.span);
+                    }
+                }
                 let t = self.instantiate_found(e, path, res, scheme, consumed, targs);
                 self.unify_at(e.span, expected, &t);
             }

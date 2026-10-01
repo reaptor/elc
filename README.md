@@ -1,13 +1,13 @@
 # elc — a fast F# → JavaScript dev compiler
 
 `elc` compiles a **strict subset of F#** to JavaScript and runs a dev server that shows compile errors in
-the terminal *and* in the browser, updating on every save. It is written in Rust, has no runtime dependencies
-(no dotnet, no node, no npm, no React) and compiles ~100 000 lines in ~45 ms; editing a function body is
-re-checked and hot-swapped in ~2 ms.
+the terminal *and* in the browser, updating on every save. It is written in Rust and needs no dotnet; it compiles
+~100 000 lines in ~45 ms, and editing a function body is re-checked and hot-swapped in ~2 ms.
 
 The same project also builds with the standard toolchain: the source is valid F# that uses the real
 **Feliz**, **Elmish** and **Fable.Core** APIs, so `dotnet build` / `dotnet fable` (and Ionide/Rider intellisense)
-work unchanged. Under `elc` those APIs are implemented by elc's own DSL, virtual DOM and Elm-architecture loop.
+work unchanged. Under `elc` those APIs are implemented by elc's own Feliz DSL and Elm-architecture loop, rendering
+with **React** from the project's `node_modules`, so React component libraries installed with npm or bun work too.
 
 ```fsharp
 module App
@@ -46,13 +46,15 @@ Program.mkProgram init update view
 ```bash
 cargo build --release
 ./target/release/elc new my-app && cd my-app
+bun install             # or: npm install  (react, react-dom, rolldown)
 elc dev                 # http://localhost:3000 — errors appear in the browser overlay, saves hot-update
 elc build --out dist    # static files
-elc check src/App.fs    # type-check only
+elc check src/App.fs    # type-check only (needs no node_modules)
 ```
 
 `elc` reads the compile order from the project's real `.fsproj` (`<Compile Include="..."/>`); package
-references are ignored (they exist for the real toolchain).
+references are ignored (they exist for the real toolchain). npm packages come from the project's `package.json` /
+`node_modules`; `elc dev`/`elc build` need `node` or `bun` on the PATH to run the bundler.
 
 ## Rules of the language
 
@@ -70,10 +72,45 @@ references are ignored (they exist for the real toolchain).
   `promise { }`. Not supported: classes/members, mutable/loops, user-defined computation expressions, units of
   measure, .NET/BCL APIs, SRTP, …
 * **JS interop** uses Fable.Core's attributes: `[<Emit>]`, `[<Import>]`/`[<ImportDefault>]`/`[<ImportAll>]`,
-  `[<Global>]`, `[<Erase>]` static-member bindings (optional/named args), `jsNative`, `!!`. Relative imports
-  (`./x.js`) are served from the project root; bare specifiers are left to your own import map.
-* React-only constructs are accepted and ignored so one source builds both ways (`Program.withReactBatched "id"`
-  = mount target); hooks and `[<ReactComponent>]` are not available — use the Elm architecture.
+  `[<Global>]`, `[<Erase>]` static-member bindings (optional/named args), `jsNative`, `!!`, and the functions
+  `import`/`importDefault`/`importAll`/`importSideEffects` (string-literal arguments) and `createObj`. Relative
+  imports (`./x.js`) are served from the project root; package imports (`"react-colorful"`) come from `node_modules`
+  (see below).
+* The view renders with React, but React's own API stays out of reach: hooks (`React.useState`, …) and
+  `[<ReactComponent>]` function components are not supported — use the Elm architecture. `[<ReactComponent>]`
+  without arguments is accepted and ignored, and `Program.withReactBatched "id"` picks the mount point.
+
+## npm packages and React components
+
+Install packages with bun or npm and bind components the way Feliz 3 documents it — the same file builds with Fable:
+
+```fsharp
+// bun add react-colorful
+[<Erase>]
+type Colorful =
+    [<ReactComponent("HexColorPicker", "react-colorful")>]
+    static member HexColorPicker(color: string, onChange: string -> unit, ?className: string) : ReactElement = React.Imported()
+
+// or on a let, with one anonymous record as the props object
+[<ReactComponent(import = "RgbaStringColorPicker", from = "react-colorful")>]
+let RgbaPicker (props: {| color: string; onChange: string -> unit |}) : ReactElement = React.Imported()
+
+// in a view:  Colorful.HexColorPicker(model.Color, SetColor >> dispatch)
+```
+
+A call becomes `createElement(HexColorPicker, {color, onChange})`, exactly as Feliz's compiler plugin emits it:
+optional arguments that are not given are left out, multi-argument callbacks are passed uncurried, options are
+erased (`Some x` → `x`, `None` → `undefined`), and a `children: ReactElement list` prop becomes the element's children.
+Other list-typed props are rejected (use an array). See `examples/colorpicker`.
+
+**How packages reach the browser.** Like Vite's dependency pre-bundling, elc collects the package imports of the
+compiled modules (plus React for the Feliz/Elmish runtime) and bundles them once with **Rolldown** (the project's
+`rolldown` devDependency) into `.elc/deps/<hash>/`, served as `/_elc/npm/<package>.js`. Each package gets an entry
+that exports exactly what is imported, and shared code (React) ends up in one chunk. The bundle is reused until the
+imports, `package.json`, the lockfile or Rolldown change; a new bundle reloads the page. Stylesheets that packages
+import (and `importSideEffects "pkg/styles.css"`) are copied next to it and linked into the page. `elc build` does
+the same with production React, minified. Missing packages, exports or tools are reported like compile errors, at the
+string in your F# source that names them.
 
 ## Errors
 
@@ -100,18 +137,21 @@ src/codegen.rs              typed AST → ES modules (tail calls → loops, asyn
 src/driver.rs               incremental build: cached parses, signature snapshots, dependency-hash check cache
 src/server.rs               dev server: HTTP + SSE, file watcher, versioned modules, hot swap, error overlay
 models/*.fs                 F# models (jsNative bodies) of FSharp.Core / Feliz / Elmish / Fable.Core, parsed by elc itself
-runtime/*.js                core (lists, equality, sprintf…), own vdom + Feliz DSL, Elmish loop, dev client
+src/deps.rs                 npm packages: entry stubs + Rolldown pre-bundling, cache, stylesheets, diagnostics
+runtime/*.js                core (lists, equality, sprintf…), Feliz DSL on React, Elmish loop, dev client
 docs/REPR.md                JS value representation contract
 ```
 
 The Feliz model (`models/Feliz.fs`, ~3700 lines) is generated from the real Feliz assembly
-(`scripts/gen_feliz_model.py`), so signatures and overloads match the real library exactly.
+(`scripts/gen_feliz_model.py`), so signatures and overloads match the real library exactly; the runtime's prop and
+style tables (`runtime/feliz_tables.js`, `scripts/gen_feliz_tables.py`) are generated from Feliz's sources, so
+elc passes React the same props Feliz does.
 
 ## Testing
 
 ```bash
 cargo test                      # error fixtures (tests/err), semantic cases and examples must compile
-node --test tests/runtime/*.test.mjs   # runtime (core, vdom, elmish) with a fake DOM
+node --test tests/runtime/*.test.mjs   # runtime (core, Feliz DSL, Elmish) with a fake React and DOM
 scripts/run-cases.sh            # differential: compile tests/cases/*.fs, run in node, compare with `dotnet fsi`
 scripts/err-oracle.sh           # does real F# also reject each tests/err fixture? (elc may only be stricter)
 scripts/fable-check.sh          # the examples compile with the real Fable compiler

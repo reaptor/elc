@@ -114,3 +114,15 @@ printfn "%d" (applyTwice (fun x -> x * 3) 2)
 printfn "%d" (parenMulti 1)
 printfn "%d" semi
 printfn "%s" (String.concat "," (List.map (fun f -> string (f 10)) lambdaInList))
+
+// anonymous record types with one field per line (the layout fantomas produces for long signatures)
+let private area
+    (size:
+        {|
+            width: int
+            height: int
+        |})
+    : int =
+    size.width * size.height
+
+printfn "%d" (area {| width = 3; height = 4 |})

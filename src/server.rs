@@ -23,6 +23,10 @@ struct State {
     types_hash: Option<u64>,
     /// per module: (hash of served JS, URL version) of the last successful build
     mod_vers: HashMap<String, (u64, String)>,
+    /// Pre-bundled npm packages served as /_elc/npm/ (src/deps.rs), their cache hash and stylesheets.
+    deps_dir: Option<PathBuf>,
+    deps_hash: Option<u64>,
+    deps_css: Vec<String>,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -71,13 +75,52 @@ fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload
             all.push(diag::to_json(d, Some(&sf)));
         }
     }
-    let text = driver.render_all(&res, true);
+    let mut text = driver.render_all(&res, true);
+    // npm packages (and React, for Feliz/Elmish) are pre-bundled with Rolldown; cached until they change
+    let mut deps: Option<crate::deps::DepsOut> = None;
+    let mut deps_failed = 0;
+    if res.ok && read_errors.is_empty() {
+        let reqs = Driver::npm_requirements(&res);
+        if !reqs.is_empty() {
+            let t1 = Instant::now();
+            match crate::deps::ensure(&proj.root, &reqs, crate::deps::Mode::Dev) {
+                Ok(o) => {
+                    if o.bundled {
+                        eprintln!("\x1b[36m⬢\x1b[0m bundled npm packages with Rolldown in {:.0}ms", t1.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    deps = Some(o);
+                }
+                Err(errs) => {
+                    let ds = driver.deps_diagnostics(&errs);
+                    for (fi, d) in &ds {
+                        match fi.and_then(|i| driver.files.get(i)) {
+                            Some(f) => {
+                                let sf = SourceFile { path: &f.display, text: &f.text, index: f.line_index() };
+                                all.push(diag::to_json(d, Some(&sf)));
+                            }
+                            None => all.push(diag::to_json(d, None)),
+                        }
+                    }
+                    text.push_str(&driver.render_deps(&ds, true));
+                    deps_failed = ds.len();
+                }
+            }
+        }
+    }
     let mut st = shared.lock().unwrap();
     st.version += 1;
     st.root = proj.root.clone();
     st.entry = driver.files.last().map(|f| f.stem.clone()).unwrap_or_default();
-    let ok = res.ok && read_errors.is_empty();
+    let ok = res.ok && read_errors.is_empty() && deps_failed == 0;
     st.ok = ok;
+    // new npm bundle: the page must reload (hot-swapping modules across two React instances would break)
+    let deps_hash = deps.as_ref().map(|d| d.hash);
+    let reload = reload || (ok && !first && deps_hash != st.deps_hash);
+    if ok {
+        st.deps_hash = deps_hash;
+        st.deps_css = deps.as_ref().map(|d| d.css.clone()).unwrap_or_default();
+        st.deps_dir = deps.map(|d| d.dir);
+    }
     if ok {
         // give every module a version and point imports at the versioned URLs (like a dev bundler),
         // so a hot update re-executes exactly the modules that changed (and their importers).
@@ -125,7 +168,8 @@ fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload
             if res.warnings > 0 { format!(" ({} warning{})", res.warnings, if res.warnings == 1 { "" } else { "s" }) } else { String::new() }
         );
     } else {
-        eprintln!("\x1b[31m✗\x1b[0m {} error{} ({:.1}ms) — fix them and save; the browser updates automatically", res.errors.max(1), if res.errors == 1 { "" } else { "s" }, elapsed.as_secs_f64() * 1000.0);
+        let n = (res.errors + deps_failed + read_errors.len()).max(1);
+        eprintln!("\x1b[31m✗\x1b[0m {} error{} ({:.1}ms) — fix them and save; the browser updates automatically", n, if n == 1 { "" } else { "s" }, elapsed.as_secs_f64() * 1000.0);
     }
     let mut st = shared.lock().unwrap();
     if !first {
@@ -161,12 +205,20 @@ fn content_type(path: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "ico" => "image/x-icon",
         "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "map" => "application/json",
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
 
-fn inject_dev(html: &str, version: u64) -> String {
+fn inject_dev(html: &str, version: u64, css: &[String]) -> String {
+    let html = &assets::inject_css_links(html, css);
     let snippet = format!(
         "<script>window.__elc_version={};</script>\n<script type=\"module\" src=\"/_elc/client.js\"></script>",
         version
@@ -226,6 +278,16 @@ fn handle(mut stream: TcpStream, shared: Shared) {
         respond(&mut stream, "200 OK", "application/json", body.as_bytes());
         return;
     }
+    if let Some(rel) = path.strip_prefix("/_elc/npm/") {
+        let dir = st.deps_dir.clone();
+        drop(st);
+        let file = dir.filter(|_| !rel.split('/').any(|s| s == ".." || s.is_empty())).map(|d| d.join(rel));
+        match file.and_then(|f| std::fs::read(f).ok()) {
+            Some(bytes) => respond(&mut stream, "200 OK", content_type(rel), &bytes),
+            None => respond(&mut stream, "404 Not Found", "text/plain", b"npm module not found (see the elc terminal for errors)"),
+        }
+        return;
+    }
     if let Some(name) = path.strip_prefix("/_elc/") {
         drop(st);
         match assets::RUNTIME_FILES.iter().find(|(n, _)| *n == name) {
@@ -253,11 +315,12 @@ fn handle(mut stream: TcpStream, shared: Shared) {
     let root = st.root.clone();
     let version = st.version;
     let entry = st.entry.clone();
+    let css = st.deps_css.clone();
     drop(st);
     let rel = path.trim_start_matches('/');
     if rel.is_empty() || rel == "index.html" {
         let html = std::fs::read_to_string(root.join("index.html")).unwrap_or_else(|_| assets::default_index_html(&entry, false));
-        let html = inject_dev(&html, version);
+        let html = inject_dev(&html, version, &css);
         respond(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes());
         return;
     }
@@ -307,6 +370,9 @@ pub fn run(dir: PathBuf, port: u16) {
         clients: Vec::new(),
         types_hash: None,
         mod_vers: HashMap::new(),
+        deps_dir: None,
+        deps_hash: None,
+        deps_css: Vec::new(),
     }));
     let mut driver = Driver::new();
     rebuild(&mut driver, &dir, &shared, true, false);
@@ -349,6 +415,12 @@ pub fn run(dir: PathBuf, port: u16) {
                         }
                         for p in &ev.paths {
                             if ignore_path(p.strip_prefix(&dir2).unwrap_or(p)) {
+                                continue;
+                            }
+                            let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            if matches!(fname.as_str(), "package.json" | "package-lock.json" | "bun.lock" | "bun.lockb" | "yarn.lock" | "pnpm-lock.yaml") {
+                                // npm dependencies changed: re-check them (a new bundle reloads the page)
+                                code = true;
                                 continue;
                             }
                             let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();

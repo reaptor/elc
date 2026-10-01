@@ -35,9 +35,9 @@ html.append("")
 gen = (oracle / "feliz_generated.txt").read_text().split("\n")
 out_gen = []
 for line in gen:
-    m = re.match(r"^    static member onChange \(handler: \((\w+) -> unit\)\) : IReactProperty", line)
+    m = re.match(r"^    static member onChange \(handler: \(([\w ]+) -> unit\)\) : IReactProperty", line)
     if m:
-        kind = {"string": "String", "bool": "Bool", "float": "Float", "Event": "Event"}.get(m.group(1), m.group(1))
+        kind = {"string": "String", "bool": "Bool", "float": "Float", "int": "Int", "Event": "Event", "File": "File", "File list": "FileList"}.get(m.group(1), m.group(1))
         out_gen.append(f'    [<CompiledName("onChange{kind}")>]')
     out_gen.append(line)
 
@@ -53,6 +53,12 @@ open Feliz.Styles
 type ReactElement = class end
 type IReactProperty = class end
 type IStyleAttribute = class end
+
+/// Placeholder body of an imported component binding: `[<ReactComponent("Name", "package")>] static member X (...) : ReactElement = React.Imported()`.
+/// Hooks and the rest of Feliz's React API are not modelled (NOT SUPPORTED IN ELC).
+[<Erase>]
+type React =
+    static member Imported () : ReactElement = jsNative
 
 """
 (root / "models/Feliz.fs").write_text(header + "\n".join(html) + "\n" + "\n".join(out_gen) + "\n")

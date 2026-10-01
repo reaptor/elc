@@ -7,6 +7,7 @@ module JsInterop =
     let importDefault<'T> (path: string) : 'T = jsNative
     let importAll<'T> (path: string) : 'T = jsNative
     let import<'T> (selector: string) (path: string) : 'T = jsNative
+    let importSideEffects (path: string) : unit = jsNative
     let createObj (kvs: (string * obj) list) : obj = jsNative
 
 module JS =

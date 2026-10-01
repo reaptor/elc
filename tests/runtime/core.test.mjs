@@ -346,3 +346,19 @@ test("Async / Promise helpers", async () => {
   assert.equal(await P.catch(e => "caught", P.reject(new Error("x"))), "caught");
   await assert.rejects(P.reject(new Error("r")), /r/);
 });
+
+test("JS interop helpers: createObj, uncurry, option erasure, importCss", async () => {
+  const { installDom } = await import("./fakedom.mjs");
+  assert.deepEqual($.JsInterop.createObj($.listOfArray([["a", 1], ["b", "x"], ["a", 2]])), { a: 2, b: "x" });
+  assert.equal($.u2(a => b => a - b)(5, 3), 2);
+  assert.equal($.u3(a => b => c => a + b + c)(1, 2, 3), 6);
+  assert.equal($.optErase($.some(0)), 0);
+  assert.equal($.optErase($.None), undefined);
+  const doc = installDom();
+  doc.head = doc.createElement("head");
+  doc.querySelectorAll = () => doc.head.childNodes;
+  $.importCss("/styles/app.css");
+  $.importCss("/styles/app.css");
+  assert.equal(doc.head.childNodes.length, 1);
+  assert.equal(doc.head.childNodes[0].getAttribute("href"), "/styles/app.css");
+});

@@ -1,10 +1,12 @@
 # elc — F# (subset) → JavaScript dev compiler
 
 `elc` compiles a **strict subset of F#** to JavaScript ES modules and runs a dev server that shows compile
-errors in the terminal and in a browser overlay, updating on every save. Written in Rust; no runtime
-dependencies (no dotnet, node, npm or React needed to *use* it).
+errors in the terminal and in a browser overlay, updating on every save. Written in Rust; needs no dotnet. UI apps
+render with React from the project's `node_modules` (installed with bun/npm), and npm packages are pre-bundled with
+the project's Rolldown (`elc dev`/`build` need `node` or `bun` on the PATH; `elc check` needs nothing).
 
 Approved design plan: `/Users/klofberg/.claude/plans/create-a-f-lite-lazy-bumblebee.md` (all its milestones are implemented).
+React + npm plan (own vdom -> React, Rolldown pre-bundling, imported components): `/Users/klofberg/.claude/plans/can-we-add-support-snappy-spring.md` (implemented).
 User-facing docs: `README.md`. JS value representation contract: `docs/REPR.md`.
 
 ## Core principles (do not break)
@@ -13,9 +15,12 @@ User-facing docs: `README.md`. JS value representation contract: `docs/REPR.md`.
    attributes or semantics of its own; it may only be *stricter* than F#. Anything outside the subset must be
    reported as `NOT SUPPORTED IN ELC` (never silently accepted or interpreted differently).
 2. The same project (`.fsproj` + `src/*.fs`) builds with the **real toolchain** (`dotnet build`, `dotnet fable`, real
-   Feliz/Elmish/Fable.Core packages) **and** with elc. Under elc those APIs are implemented by our own DSL, own vdom
-   and own Elmish-style loop (`runtime/*.js`). elc depends on no external tool or library. React-only constructs
-   (`Program.withReactBatched "id"`, `[<ReactComponent>]`) are accepted and ignored; hooks are unsupported.
+   Feliz/Elmish/Fable.Core packages) **and** with elc. Under elc those APIs are implemented by our own Feliz DSL and
+   Elmish-style loop (`runtime/feliz.js`, `runtime/elmish.js`) rendering with **real React** (react/react-dom from npm;
+   the own vdom was removed at the user's request). npm packages (React included) are bundled by the project's
+   **Rolldown** (src/deps.rs); the elc binary itself still has no JS dependency. `Program.withReactBatched "id"` =
+   mount point; `[<ReactComponent>]` without arguments is ignored; `[<ReactComponent("X", "pkg")>] … = React.Imported()`
+   binds an npm component (Feliz 3 style). Hooks and other React APIs stay unsupported (user decision: not for now).
 3. **Inference policy:** full F#-style HM inference inside a file, except that every **non-private top-level
    function/value and every external binding must be fully annotated** (all parameters + return type). Private
    top-levels, locals, lambdas and patterns are inferred, in textual order (F# define-before-use). Other files only
@@ -36,21 +41,30 @@ src/check/
   mod.rs                    PHASE B driver: Checker, Env, top-level let handling, rec groups, generalization, mismatch reports
   expr.rs pat.rs call.rs    expressions, patterns, overload resolution/method groups, printf typing, CEs, comprehensions
   exhaust.rs                Maranget exhaustiveness/redundancy
-src/codegen.rs              typed AST -> ES module text (Dest::{Return,Var,Stmt,Comp}, self tail calls -> loops, async/await)
+src/codegen.rs              typed AST -> ES module text (Dest::{Return,Var,Stmt,Comp}, self tail calls -> loops, async/await);
+                            package imports -> /_elc/npm/<spec>.js stubs, imported component calls, records NpmUses
+src/deps.rs                 npm pre-bundling: entry stubs + generated rolldown.config.mjs, run via node/bun, cache
+                            .elc/deps/<hash>-dev|prod, CSS copying/linking, Elm-style errors (DepsError -> driver)
 src/driver.rs               build pipeline + incremental caches (parse cache, per-file signature snapshots, check cache)
-src/server.rs               dev server: HTTP + SSE + notify watcher, module content versioning, hot-swap metadata
+src/server.rs               dev server: HTTP + SSE + notify watcher, module content versioning, hot-swap metadata,
+                            serves /_elc/npm/ from the deps dir, reloads when the deps hash changes
 src/project.rs              .fsproj reader (<Compile Include> order; PackageReferences ignored)
 src/assets.rs               embedded runtime files, index.html/scaffold templates
 src/bench.rs                `elc bench` synthetic benchmark
 models/*.fs                 API models in F# syntax with `jsNative` bodies, parsed by elc itself (see below)
-runtime/                    core.js (lists, equality, sprintf, List/Array/Option/Result/String/Map/Set/Async/Promise),
-                            vdom.js (own vdom + Feliz DSL: Html/prop/style/length, SVG), elmish.js (Program/Cmd loop),
-                            client.js (dev overlay + hot update), runtime.js (aggregator)
+runtime/                    core.js (lists, equality, sprintf, List/Array/Option/Result/String/Map/Set/Async/Promise,
+                            JsInterop.createObj, u2..u5, optErase, importCss), runtime.js (= core only),
+                            feliz.js (Feliz DSL -> React elements; React injected by setReact), feliz_tables.js
+                            (GENERATED prop/style key+keyword tables), elmish.js (Program/Cmd loop on createRoot),
+                            react.js (imports the npm react stubs, wires feliz+elmish; imported as `$R`),
+                            client.js (dev overlay + hot update)
 tests/err/*.fs              error fixtures; first line `// expect: A|B` (substrings that must appear in output)
 tests/cases/*.fs            semantic cases (+ optional *.expected); differential vs `dotnet fsi`
-tests/integration.rs        cargo integration tests; tests/runtime/*.test.mjs  node tests for the runtime (fake DOM)
-scripts/                    run-cases.sh, err-oracle.sh, fable-check.sh, conformance.py, gen_feliz_model.py, oracle/ (dotnet project)
-examples/                   counter, todo, interop (each has a real .fsproj)
+tests/integration.rs        cargo integration tests; tests/runtime/*.test.mjs  node tests for the runtime (fake React + fake DOM)
+scripts/                    run-cases.sh, err-oracle.sh, fable-check.sh, conformance.py, gen_feliz_model.py,
+                            gen_feliz_tables.py, oracle/ (dotnet project)
+examples/                   counter, todo, interop, colorpicker (npm react-colorful); each has a real .fsproj and a
+                            package.json (run `bun install` in it before `elc dev`/`build`)
 ```
 
 ## How the pipeline works
@@ -64,10 +78,16 @@ examples/                   counter, todo, interop (each has a real .fsproj)
    `Codegen` emits the module JS. Results cached in `Driver.cache` with dependency signature hashes.
 4. Models (`models/*.fs`) are parsed + Phase-A'd once per process (`driver::load_models`, ~5 ms release).
    `FSharpCore.fs` is auto-opened (`Globals.auto_open`); JS symbol of `module X = let f` is `$.X.f`, of a static member
-   `Html.div` is `$.Html.div`; `[<CompiledName("x")>]` overrides (used for `prop.onChange*` overloads).
-5. Dev server: SSE `/_elc/events` + `/_elc/status` JSON (`ok` with `entryUrl`/`hot`/`reload`, or `error` with diagnostics);
+   `Html.div` is `$R.Html.div` (Feliz/Elmish model paths start with `$R`); `[<CompiledName("x")>]` overrides (used for
+   `prop.onChange*` overloads).
+5. npm step (dev + build, only when a module imports a package or uses `$R`): `Driver::npm_requirements` unions each
+   file's `NpmUses` (+ react/react-dom stubs for `$R`) -> `deps::ensure` -> `.elc/deps/<hash>-<mode>/` (reused while
+   imports, package.json, lockfiles, rolldown version and mode are unchanged). Errors point at the string literal
+   naming the package/export (`Driver::locate_literal`).
+6. Dev server: SSE `/_elc/events` + `/_elc/status` JSON (`ok` with `entryUrl`/`hot`/`reload`, or `error` with diagnostics);
    modules are served with content-hash-versioned imports (`/m/X.js?v=…`); client dynamic-imports the new entry and
-   `Program.run` swaps update/view keeping the model (`hot:"swap"`) or restarts (`"restart"`, when type declarations changed).
+   `Program.run` swaps update/view keeping the model (`hot:"swap"`) or restarts (`"restart"`, when type declarations
+   changed); a changed npm bundle forces `reload` (never two React instances in one page).
 
 ### Key conventions (details in docs/REPR.md)
 int = number with `|0`/`Math.imul`; tuple = array; list = `null`/`{h,t}`; option/Result/unions = `{$:tag,_0,..}`;
@@ -94,7 +114,9 @@ scripts/fable-check.sh                       # real Fable compiles the examples
 python3 scripts/conformance.py && (cd scripts/oracle && dotnet build)   # models vs real Feliz/Elmish/FSharp.Core
 ```
 Known conformance artifacts: `List.sum`/`Async.Parallel` style entries where the real signature uses `seq`/SRTP
-(our model uses `list` / `numeric`), plus `Html.fragment`-like helpers that only exist in our runtime.
+(our model uses `list` / `numeric`), `Html.fragment`-like helpers that only exist in our runtime, and FS0041 on the
+`prop.onError`/`prop.onSelect` `(Event -> unit)` checks (UIEvent/Event overload ambiguity in the real Feliz).
+E2E of a UI change: `cd examples/<x> && bun install && elc dev` and drive the page in the browser.
 Adding a language feature: add a `tests/cases/*.fs` (valid F#, prints with `printfn`) and confirm it matches dotnet.
 Adding an error: add `tests/err/*.fs` with a `// expect:` header and confirm real F# also rejects it (or that it is an
 intentional elc-only strictness rule).
@@ -103,10 +125,13 @@ intentional elc-only strictness rule).
 `models/Feliz.fs` and `models/Browser.fs` are generated from the real Feliz 3.3.3 assembly (needs dotnet + NuGet cache):
 ```bash
 cd scripts/oracle && dotnet fsi dump.fsx Feliz.Html > html_dump.txt && dotnet fsi dump_feliz.fsx > feliz_generated.txt 2> feliz_generated.err
-cd ../.. && python3 scripts/gen_feliz_model.py
+cd ../.. && python3 scripts/gen_feliz_model.py && python3 scripts/gen_feliz_tables.py
 ```
-Runtime counterparts are Proxy-based (`prop.*`, `style.*`, `length.*`, `Html.*` fall back to generic attribute/tag creation)
-so newly generated members work without runtime edits unless they need special handling.
+Runtime counterparts are Proxy-based (`prop.*`, `style.*`, `length.*`, `Html.*` fall back to generic attribute/tag creation).
+`runtime/feliz_tables.js` (from Feliz's Properties.fs/Styles.fs) supplies the exact React keys (`isChecked`->`checked`,
+ARIA names), list joins and nested keyword members (`prop.role.button`, `style.display.flex`); it even reproduces Feliz
+quirks (`style.paddingBlock` -> `marginBlock`) because elc must mean what Feliz means. Hand-written special cases (onChange
+variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` in runtime/feliz.js.
 
 ## Status (implemented and verified)
 
@@ -115,22 +140,30 @@ so newly generated members work without runtime edits unless they need special h
   overloaded static members with named/optional args, FS0072-style indeterminate lookups, FS0495-style named-arg rule),
   codegen (tail-call loops, async/await CEs, comprehensions, pattern compilation incl. or-patterns with bindings).
 - Dev server with live overlay, hot update preserving Elmish model, static file reload, per-module versioning.
+- React rendering (own vdom removed) + npm packages via Rolldown pre-bundling (dev + prod, cached, CSS linking);
+  Feliz 3 `[<ReactComponent("X","pkg")>]` bindings verified against real Fable output (same createElement calls);
+  `import`/`importDefault`/`importAll`/`importSideEffects`, `createObj` work (they used to compile to missing runtime).
 - Language/library subset: modules/namespaces, records, unions, generics, pipes/composition, `sprintf/printfn/$""`,
   `try/with/finally`, `for`, list/array comprehensions, `async/task/promise`, `Map/Set`, most of List/Array/Option/Result/String,
   Feliz (all `Html`/`prop`/`style`/`length` generated), Elmish `Program.mkProgram/mkSimple/run`, `Cmd.*` incl. `OfFunc/OfAsync/OfPromise`,
   Fable.Core `Emit/Import/ImportDefault/ImportAll/Global/Erase`, `jsNative`, `!!`.
 - Performance (release): 97k lines / 200 files cold ≈ 45 ms; body edit ≈ 2.5 ms; public-signature change ≈ 7.5 ms; no-op ≈ 1.4 ms.
-- Tests: 3 cargo integration tests (25 error fixtures), 42 runtime tests, 15 differential cases all green; examples verified
-  with elc, `dotnet build` and real Fable.
+- Tests: 3 cargo integration tests (29 error fixtures) + deps unit tests, 38 runtime tests, 15 differential cases all
+  green; examples verified with elc (dev + build, in the browser), `dotnet build` and real Fable.
 
 ## Known limitations
 
 - Unsupported by design/for now: classes and instance members, `mutable`/`while`, user-defined computation expressions,
-  units of measure, `seq`/`Seq`, BCL/.NET APIs (`System.*`), SRTP, React hooks/`[<ReactComponent>]` semantics, `use`.
+  units of measure, `seq`/`Seq`, BCL/.NET APIs (`System.*`), SRTP, React hooks / function components / context /
+  `React.*` API (only `React.Imported()` is modelled), `ReactLegacy.createElement`, `use`.
+- npm: relative `.jsx`/`.tsx` component files are not compiled (only `.js`); non-CSS assets imported from package JS
+  (`import logo from "./x.svg"`) fail to bundle; the deps bundle for `elc build` is minified but user modules are not.
+- Option erasure/uncurrying happen only at imported-component call sites; other `[<Import>]` calls pass elc values
+  (curried functions, `{$:tag}` options) as they are. Relative `[<Import>]` paths resolve against the *using* file.
 - Elmish: no `Program.withSubscription`/`Sub` yet; no `Cmd.ofEffect`; `Program.withReactBatched/Synchronous` only.
 - Codegen: `match` compiles to if-chains (no decision trees); TCO only for direct self-recursion (and only when the body
   creates no closures); mutually recursive functions can still overflow the stack.
-- `Html.fragment`/`React.*` helpers are not modelled; SVG works via Proxy/namespace handling but is lightly tested.
+- `Html.fragment`/`React.Fragment` are not modelled (runtime-only `Html.fragment` exists); SVG is rendered by React.
 - Structural `%A`/`show` output is best-effort; `string` on records/unions is not F#-exact; float formatting follows JS.
 - `elc build` output is unbundled ES modules + copied static files (no minification/bundling, no npm resolution —
   bare imports are left to the page's import map).
@@ -140,6 +173,9 @@ so newly generated members work without runtime edits unless they need special h
 
 ## Next steps (suggested order)
 
+0. **React/npm follow-ups:** `ReactLegacy.createElement` + `React.Fragment` models; compile relative `.jsx/.tsx` components
+   through Rolldown; asset imports from packages (Rolldown asset plugin); a node/react-dom smoke test in CI; consider
+   embedding the `rolldown` crate once its Rust API is supported (today: no semver, no docs).
 1. **Elmish completeness:** `Program.withSubscription` + `Sub` (timers, window events), `Cmd.ofEffect`, `Program.withConsoleTrace` no-op,
    `Elmish.Navigation`/routing (`Feliz.Router` model + runtime) for multi-page apps.
 2. **Elmish Land / project conventions** (long-term goal stated by the user: compile Elmish Land projects): file-based
@@ -172,4 +208,10 @@ so newly generated members work without runtime edits unless they need special h
   unification; ambiguity is an error (as in F#, e.g. `prop.onChange (fun x -> ...)` needs an annotation).
 - dotnet `fsi` formats floats with the current culture: run with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` (the scripts do).
 - Generated/derived artifacts live in `scripts/oracle/` (html_dump.txt, feliz_generated.*); `bin/obj/` are git-ignored.
+- `.elc/` (per project) is the npm bundle cache (`deps/<hash>-dev|prod`, `deps-src/` stubs + generated
+  rolldown.config.mjs); it is safe to delete. Rolldown 1.x: entry paths must be absolute/`./`, it no longer bundles CSS
+  (our inline plugin turns `.css` into empty modules and reports them in evaluation order), `transform.define` sets
+  `process.env.NODE_ENV`, `onLog` escalates UNRESOLVED_IMPORT to an error.
+- The signature hash of a binding includes its JsRef, so changing an `[<Import>]`/`[<ReactComponent>]` path recompiles
+  the files that use it.
 - Memory notes for this project also exist in `/Users/klofberg/.claude/projects/-Users-klofberg-Projects-elc/memory/`.

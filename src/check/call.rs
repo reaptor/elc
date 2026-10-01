@@ -118,6 +118,10 @@ impl<'g> Checker<'g> {
     }
 
     pub(crate) fn method_as_value(&mut self, e: &Expr, name: &str, cands: Vec<Arc<MemberSig>>, consumed: usize, expected: &Ty) {
+        if cands.iter().any(|c| matches!(c.js, JsRef::Component { .. })) {
+            self.component_not_called(e.span, name);
+            return;
+        }
         let pick = cands.iter().find(|c| c.is_property).or_else(|| if cands.len() == 1 { cands.first() } else { None });
         match pick {
             Some(sig) if sig.is_property || (sig.params.len() == 1 && !sig.params[0].optional) => {
@@ -164,6 +168,14 @@ impl<'g> Checker<'g> {
                     return;
                 }
                 Some(Found::Value(res, scheme, consumed)) => {
+                    if let Res::Value(info) = &res {
+                        if consumed == path.parts.len() {
+                            if matches!(info.js, JsRef::Component { .. }) && args.len() != info.arity as usize {
+                                self.component_not_called(e.span, &fname);
+                            }
+                            self.check_import_args(&info.js, &fname, args, e.span);
+                        }
+                    }
                     let pf = match &res {
                         Res::Value(info) if consumed == path.parts.len() => match &info.js {
                             JsRef::Model(p) if p.len() == 1 && matches!(&*p[0], "sprintf" | "printfn" | "failwithf") => Some(p[0].clone()),
@@ -248,6 +260,30 @@ impl<'g> Checker<'g> {
         }
         if !broken {
             self.unify_at(e.span, expected, &cur);
+        }
+    }
+
+    pub(crate) fn component_not_called(&mut self, span: Span, name: &str) {
+        self.err(
+            Diagnostic::error("unsupported", "Not supported in elc", span, format!("`{}` is an imported React component; it can only be called with all of its arguments.", name))
+                .hint("Feliz turns each call into `createElement(...)`; wrap it in a lambda if you need a function value."),
+        );
+    }
+
+    /// Fable's `import`/`importDefault`/`importAll`/`importSideEffects` compile to static imports, so their arguments must
+    /// be string literals and the call must be complete.
+    pub(crate) fn check_import_args(&mut self, js: &JsRef, name: &str, args: &[Expr], span: Span) {
+        let JsRef::Model(p) = js else { return };
+        if !(p.len() == 2 && &*p[0] == "JsInterop" && matches!(&*p[1], "import" | "importDefault" | "importAll" | "importSideEffects")) {
+            return;
+        }
+        let want = if &*p[1] == "import" { 2 } else { 1 };
+        let bad = args.iter().find(|a| !matches!(a.kind, ExprKind::Lit(Lit::Str(_))));
+        if args.len() != want || bad.is_some() {
+            self.err(
+                Diagnostic::error("unsupported", "Not supported in elc", bad.map_or(span, |a| a.span), format!("The arguments of `{}` must be string literals.", name))
+                    .hint("Imports are resolved when compiling (as in Fable), e.g. `importDefault \"some-package\"` or `import \"Button\" \"some-package\"`."),
+            );
         }
     }
 

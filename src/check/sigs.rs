@@ -21,12 +21,91 @@ pub struct SigResult {
     pub declared: Vec<Sym>,
 }
 
+/// First segment of `JsRef::Model` paths that live in /_elc/react.js instead of /_elc/runtime.js.
+pub const REACT_RUNTIME: &str = "$R";
+
 pub fn attr<'a>(attrs: &'a [Attr], name: &str) -> Option<&'a Attr> {
     attrs.iter().find(|a| a.name == name)
 }
 
 pub fn has_external_attr(attrs: &[Attr]) -> bool {
-    attrs.iter().any(|a| matches!(a.name.as_str(), "Emit" | "Import" | "ImportDefault" | "ImportAll" | "Global"))
+    attrs.iter().any(|a| matches!(a.name.as_str(), "Emit" | "Import" | "ImportDefault" | "ImportAll" | "Global")) || component_import(attrs).is_some()
+}
+
+/// `[<ReactComponent("Name", "pkg")>]` or `[<ReactComponent(import = "Name", from = "pkg")>]` (Feliz 3 imported component):
+/// (selector, path, attribute span). `[<ReactComponent>]` / `[<ReactComponent(true)>]` are not imports (and are ignored).
+pub fn component_import(attrs: &[Attr]) -> Option<(String, String, Span)> {
+    let a = attr(attrs, "ReactComponent")?;
+    let named = |key: &str| {
+        a.args.iter().find_map(|e| match &e.kind {
+            ExprKind::BinOp(op, l, r) if &**op == "=" => match (&l.kind, &r.kind) {
+                (ExprKind::Ident(id), ExprKind::Lit(Lit::Str(s))) if id.parts.len() == 1 && &*id.parts[0].name == key => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+    };
+    if let (Some(sel), Some(path)) = (named("import"), named("from")) {
+        return Some((sel, path, a.span));
+    }
+    match (attr_str(a, 0), attr_str(a, 1)) {
+        (Some(sel), Some(path)) if a.args.len() == 2 => Some((sel, path, a.span)),
+        _ => None,
+    }
+}
+
+/// The body Feliz requires for an imported component binding: `React.Imported()`.
+fn is_react_imported(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::App(f, args) => {
+            let head_ok = match &f.kind {
+                ExprKind::Ident(p) => {
+                    let parts: Vec<&str> = p.parts.iter().map(|x| &*x.name).collect();
+                    parts == ["React", "Imported"] || parts == ["Feliz", "React", "Imported"]
+                }
+                _ => false,
+            };
+            head_ok && args.len() == 1 && matches!(args[0].kind, ExprKind::Lit(Lit::Unit))
+        }
+        ExprKind::Typed(inner, _) => is_react_imported(inner),
+        _ => false,
+    }
+}
+
+fn is_react_element(t: &Ty) -> bool {
+    matches!(&**t, TyK::Con(n, a) if &**n == "Feliz.ReactElement" && a.is_empty())
+}
+
+/// How a component parameter of type `t` is passed to JavaScript (Fable's interop conventions), or why it cannot be.
+/// Fable passes an F# list object as is; only as `children` does React treat it like an array, so other list props are
+/// rejected (an array means the same thing in both compilers).
+fn prop_kind(name: &str, t: &Ty) -> Result<PropKind, String> {
+    match &**t {
+        TyK::Con(n, a) if &**n == "list" && a.len() == 1 => {
+            if name == "children" && is_react_element(&a[0]) {
+                Ok(PropKind::ElemList)
+            } else {
+                Err("a list".into())
+            }
+        }
+        TyK::Con(n, a) if &**n == "option" && a.len() == 1 => Ok(PropKind::OptErase),
+        TyK::Fun(_, r) => {
+            let mut n = 1u8;
+            let mut cur = r.clone();
+            while let TyK::Fun(_, r2) = &*cur.clone() {
+                n += 1;
+                cur = r2.clone();
+            }
+            if n > 5 {
+                Err("a function with more than 5 parameters".into())
+            } else if n >= 2 {
+                Ok(PropKind::Uncurry(n))
+            } else {
+                Ok(PropKind::Plain)
+            }
+        }
+        _ => Ok(PropKind::Plain),
+    }
 }
 
 pub fn attr_str(a: &Attr, idx: usize) -> Option<String> {
@@ -56,7 +135,8 @@ pub fn collect(g: &mut Globals, file_idx: u32, file: &File, builtin: bool, stem:
         builtin,
         diags: Vec::new(),
         lines: Vec::new(),
-        js_path: Vec::new(),
+        // Feliz and Elmish live in the React part of the runtime (`$R`, /_elc/react.js); everything else in `$`
+        js_path: if builtin && matches!(stem, "Feliz" | "Elmish") { vec![REACT_RUNTIME.into()] } else { Vec::new() },
         user_prefix: Vec::new(),
         declared: Vec::new(),
     };
@@ -312,7 +392,7 @@ impl<'a> SigCtx<'a> {
             TypeKindDef::Union(cs) => format!("union {} {}", full, cs.iter().map(|c| format!("{}({:?})", c.name, c.fields)).collect::<Vec<_>>().join("|")),
             TypeKindDef::Opaque => format!("opaque {}", full),
             TypeKindDef::Members(m) => {
-                let mut v: Vec<String> = m.iter().flat_map(|(k, xs)| xs.iter().map(move |x| format!("{}({:?}):{:?}", k, x.params.iter().map(|p| (&p.ty, p.optional)).collect::<Vec<_>>(), x.ret))).collect();
+                let mut v: Vec<String> = m.iter().flat_map(|(k, xs)| xs.iter().map(move |x| format!("{}({:?}):{:?} {:?}", k, x.params.iter().map(|p| (&p.ty, p.optional)).collect::<Vec<_>>(), x.ret, x.js))).collect();
                 v.sort();
                 format!("members {} {}", full, v.join(";"))
             }
@@ -366,6 +446,42 @@ impl<'a> SigCtx<'a> {
         default
     }
 
+    /// Validate an imported component binding and describe its props (problems are reported, and the binding is still
+    /// registered so that its call sites do not produce follow-up errors). `params` are (name, type, arg index, element).
+    #[allow(clippy::too_many_arguments)]
+    fn component_props(&self, name: &Ident, body: Option<&Expr>, ret: &Ty, params: &[(Sym, Ty, u8, Option<u8>)], span: Span, aspan: Span, diags: &mut Vec<Diagnostic>) -> Vec<PropParam> {
+        if !body.map_or(false, is_react_imported) {
+            diags.push(
+                Diagnostic::error("unsupported", "Not supported in elc", body.map_or(span, |b| b.span), format!("The imported component `{}` must have `React.Imported()` as its body.", name.name))
+                    .hint("With `[<ReactComponent(\"Name\", \"package\")>]`, calls are replaced by `createElement(Name, props)`, so the body is never run. Feliz uses `= React.Imported()`."),
+            );
+        }
+        if !is_react_element(ret) && !matches!(&**ret, TyK::Err) {
+            diags.push(Diagnostic::error("unsupported", "Not supported in elc", span, format!("The imported component `{}` must return `ReactElement`.", name.name)).hint("Annotate it as `... : ReactElement = React.Imported()`."));
+        }
+        let mut props = Vec::new();
+        let spread = params.len() == 1 && matches!(&*params[0].1, TyK::Anon(_));
+        for (pname, t, arg, elem) in params {
+            let kind = if spread {
+                PropKind::Spread
+            } else {
+                match prop_kind(pname, t) {
+                    Ok(k) => k,
+                    Err(what) => {
+                        diags.push(
+                            Diagnostic::error("unsupported", "Not supported in elc", span, format!("The prop `{}` of the imported component `{}` is {}, which has no JavaScript equivalent here.", pname, name.name, what))
+                                .hint("Use an array (e.g. `string[]`) for JavaScript props. Only a `children: ReactElement list` prop can be a list."),
+                        );
+                        PropKind::Plain
+                    }
+                }
+            };
+            props.push(PropParam { name: pname.clone(), kind, arg: *arg, elem: *elem });
+        }
+        let _ = aspan;
+        props
+    }
+
     fn member(&mut self, m: &Member, td: &TypeDecl, diags: &mut Vec<Diagnostic>) -> Option<MemberSig> {
         let mut gens: Vec<Sym> = td.params.clone();
         let mut params = Vec::new();
@@ -389,6 +505,19 @@ impl<'a> SigCtx<'a> {
                 return None;
             }
         };
+        if let Some((selector, path, aspan)) = component_import(&m.attrs) {
+            let named: Vec<(Sym, Ty, u8, Option<u8>)> = m.params.iter().zip(params.iter()).enumerate().map(|(i, (p, mp))| (p.name.clone(), mp.ty.clone(), i as u8, None)).collect();
+            let props = self.component_props(&m.name, m.body.as_ref(), &ret, &named, m.span, aspan, diags);
+            return Some(MemberSig {
+                name: m.name.name.clone(),
+                params,
+                ret,
+                is_property: m.is_property,
+                js: JsRef::Component { selector, path, props: Arc::new(props) },
+                low_priority: false,
+                ngen: gens.len() as u32,
+            });
+        }
         let jsname: Sym = attr(&m.attrs, "CompiledName").and_then(|a| attr_str(a, 0)).map(|s| s.into()).unwrap_or_else(|| m.name.name.clone());
         let mut path = self.js_path.clone();
         path.push(td.name.name.clone());
@@ -526,7 +655,7 @@ impl<'a> SigCtx<'a> {
             self.diags.push(Diagnostic::error("missing-annotation", "Missing type annotation", span, detail).hint(hint));
             return;
         }
-        let ty = funs(&ptys, ret);
+        let ty = funs(&ptys, ret.clone());
         let mut kinds = vec![0u8; gens.len()];
         for (tv, cname) in &b.constraints {
             if let Some(i) = gens.iter().position(|g| g == tv) {
@@ -556,9 +685,51 @@ impl<'a> SigCtx<'a> {
             (JsRef::Global(_), Some(a)) => JsRef::Global(attr_str(a, 0).unwrap_or_else(|| name.name.to_string())),
             (j, _) => j,
         };
+        let js = match component_import(&b.attrs) {
+            Some((selector, path, aspan)) => {
+                let mut named: Vec<(Sym, Ty, u8, Option<u8>)> = Vec::new();
+                let mut bad = None;
+                for (i, (p, t)) in b.params.iter().zip(ptys.iter()).enumerate() {
+                    match (&p.kind, &**t) {
+                        (PatKind::Unit, _) => {}
+                        (PatKind::Typed(inner, _), _) if matches!(inner.kind, PatKind::Var(_)) => {
+                            if let PatKind::Var(id) = &inner.kind {
+                                named.push((id.name.clone(), t.clone(), i as u8, None));
+                            }
+                        }
+                        (PatKind::Tuple(items), TyK::Tuple(ts)) => {
+                            for (j, (it, et)) in items.iter().zip(ts.iter()).enumerate() {
+                                match &it.kind {
+                                    PatKind::Typed(inner, _) if matches!(inner.kind, PatKind::Var(_)) => {
+                                        if let PatKind::Var(id) = &inner.kind {
+                                            named.push((id.name.clone(), et.clone(), i as u8, Some(j as u8)));
+                                        }
+                                    }
+                                    _ => bad = Some(it.span),
+                                }
+                            }
+                        }
+                        _ => bad = Some(p.span),
+                    }
+                }
+                if let Some(sp) = bad {
+                    self.diags.push(
+                        Diagnostic::error("unsupported", "Not supported in elc", sp, "Each parameter of an imported component must be a single named, annotated parameter such as `(value: string)`.")
+                            .hint("The parameter names become the prop names of the React component."),
+                    );
+                    return;
+                }
+                let mut diags = Vec::new();
+                let props = self.component_props(&name, Some(&b.body), &ret, &named, b.span, aspan, &mut diags);
+                self.diags.extend(diags);
+                JsRef::Component { selector, path, props: Arc::new(props) }
+            }
+            None => js,
+        };
         let scheme = Scheme { kinds, ty };
         let mut pr = Printer::new(None);
-        self.lines.push(format!("val {}.{} : {} [{}] {:?}", container, name.name, pr.show(&scheme.ty), b.params.len(), scheme.kinds));
+        // the JS reference is part of the signature: files that call an external binding compile to its import
+        self.lines.push(format!("val {}.{} : {} [{}] {:?} {:?}", container, name.name, pr.show(&scheme.ty), b.params.len(), scheme.kinds, js));
         let info = ValueInfo { scheme, arity: b.params.len() as u8, js };
         self.g.module_mut(container).values.insert(name.name.clone(), Arc::new(info));
     }

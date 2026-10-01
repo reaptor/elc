@@ -3,7 +3,7 @@
 # usage: scripts/fable-check.sh [example ...]    (needs dotnet; installs Fable as a local tool from the NuGet cache/feed)
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-examples=("$@"); [ ${#examples[@]} -eq 0 ] && examples=(counter todo interop)
+examples=("$@"); [ ${#examples[@]} -eq 0 ] && examples=(counter todo interop colorpicker)
 for ex in "${examples[@]}"; do
   tmp="$(mktemp -d)"; cp -r "$ROOT/examples/$ex/." "$tmp/"
   ( cd "$tmp" && dotnet new tool-manifest > /dev/null 2>&1

@@ -9,6 +9,7 @@ mod ast;
 mod bench;
 mod check;
 mod codegen;
+mod deps;
 mod diag;
 mod driver;
 mod lexer;
@@ -64,8 +65,9 @@ fn main() {
             std::fs::write(dir.join(format!("{}.fsproj", proj_name)), assets::template_fsproj()).unwrap();
             std::fs::write(dir.join("src/App.fs"), assets::TEMPLATE_APP).unwrap();
             std::fs::write(dir.join("index.html"), assets::TEMPLATE_INDEX.replace("<title>Counter</title>", &format!("<title>{}</title>", proj_name))).unwrap();
-            std::fs::write(dir.join(".gitignore"), "bin/\nobj/\ndist/\nnode_modules/\n").unwrap();
-            eprintln!("created {}\n\n  cd {}\n  elc dev\n", dir.display(), dir.display());
+            std::fs::write(dir.join("package.json"), assets::template_package_json(&proj_name)).unwrap();
+            std::fs::write(dir.join(".gitignore"), "bin/\nobj/\ndist/\nnode_modules/\n.elc/\n").unwrap();
+            eprintln!("created {}\n\n  cd {}\n  bun install      (or: npm install)\n  elc dev\n", dir.display(), dir.display());
         }
         "bench" => {
             let num = |flag: &str, d: usize| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(d);
@@ -94,6 +96,21 @@ fn main() {
                 eprintln!("{} error(s); nothing written", res.errors);
                 std::process::exit(1);
             }
+            // npm packages (and React, for Feliz/Elmish) are pre-bundled with Rolldown
+            let reqs = driver::Driver::npm_requirements(&res);
+            let deps = if reqs.is_empty() {
+                None
+            } else {
+                match deps::ensure(&proj.root, &reqs, deps::Mode::Prod) {
+                    Ok(o) => Some(o),
+                    Err(errs) => {
+                        let ds = d.deps_diagnostics(&errs);
+                        print!("{}", d.render_deps(&ds, true));
+                        eprintln!("{} error(s); nothing written", ds.len());
+                        std::process::exit(1);
+                    }
+                }
+            };
             std::fs::create_dir_all(out.join("m")).unwrap();
             std::fs::create_dir_all(out.join("_elc")).unwrap();
             for (f, o) in d.files.iter().zip(res.outputs.iter()) {
@@ -103,9 +120,15 @@ fn main() {
                 std::fs::write(out.join("_elc").join(name), text).unwrap();
             }
             copy_static(&proj.root, &proj.root, &out);
+            let npm_out = out.join("_elc").join("npm");
+            let _ = std::fs::remove_dir_all(&npm_out);
+            if let Some(dep) = &deps {
+                copy_dir(&dep.dir, &npm_out);
+            }
             let entry = d.files.last().map(|f| f.stem.clone()).unwrap_or_default();
             let user_index = proj.root.join("index.html");
             let html = std::fs::read_to_string(&user_index).unwrap_or_else(|_| assets::default_index_html(&entry, false));
+            let html = assets::inject_css_links(&html, deps.as_ref().map_or(&[][..], |dp| &dp.css[..]));
             std::fs::write(out.join("index.html"), html).unwrap();
             eprintln!("wrote {} file(s) to {}", d.files.len(), out.display());
         }
@@ -130,6 +153,21 @@ fn main() {
     }
 }
 
+/// Copy a directory tree (the npm bundle) without its bookkeeping files.
+fn copy_dir(src: &std::path::Path, dest: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(src) else { return };
+    let _ = std::fs::create_dir_all(dest);
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if p.is_dir() {
+            copy_dir(&p, &dest.join(&name));
+        } else if !matches!(name.as_str(), ".done" | "css.json" | "css-links.json") {
+            let _ = std::fs::copy(&p, dest.join(&name));
+        }
+    }
+}
+
 /// Copy non-source project files (html, css, images, local JS modules) into the output directory.
 fn copy_static(root: &std::path::Path, dir: &std::path::Path, out: &std::path::Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -143,7 +181,8 @@ fn copy_static(root: &std::path::Path, dir: &std::path::Path, out: &std::path::P
             copy_static(root, &p, out);
         } else {
             let ext = p.extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            if matches!(ext.as_str(), "fs" | "fsproj" | "fsx") || name.starts_with('.') || name == "index.html" {
+            let npm_file = matches!(name.as_str(), "package.json" | "package-lock.json" | "bun.lock" | "bun.lockb" | "yarn.lock" | "pnpm-lock.yaml");
+            if matches!(ext.as_str(), "fs" | "fsproj" | "fsx") || name.starts_with('.') || name == "index.html" || npm_file {
                 continue;
             }
             let rel = p.strip_prefix(root).unwrap_or(&p);

@@ -32,6 +32,33 @@ pub enum JsRef {
     Import { selector: String, path: String },
     /// `[<Global>]` / `[<Import("*","...")>]` etc: global JS name.
     Global(String),
+    /// `[<ReactComponent("Name", "pkg")>]` (Feliz 3 imported component): a call becomes
+    /// `createElement(<import>, {param: arg, ...})`, like the Feliz compiler plugin emits.
+    Component { selector: String, path: String, props: Arc<Vec<PropParam>> },
+}
+
+/// One parameter of an imported React component binding and how its value is passed to JavaScript.
+#[derive(Clone, Debug)]
+pub struct PropParam {
+    pub name: Sym,
+    pub kind: PropKind,
+    /// Index of the argument that supplies it (method parameter, or curried `let` parameter).
+    pub arg: u8,
+    /// Element index when a `let` parameter is a tuple pattern (`(a: int, b: string)`).
+    pub elem: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PropKind {
+    Plain,
+    /// `ReactElement list` -> JS array
+    ElemList,
+    /// curried F# function of this arity -> n-ary JS function
+    Uncurry(u8),
+    /// `'a option` -> value or undefined (Fable erases options)
+    OptErase,
+    /// the single anonymous-record parameter is the props object itself
+    Spread,
 }
 
 #[derive(Clone, Debug)]

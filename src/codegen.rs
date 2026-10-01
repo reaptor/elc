@@ -66,6 +66,23 @@ pub struct Codegen<'a> {
     tco: Option<Tco>,
     /// Directory of the source file relative to the project root (for resolving `./x.js` imports).
     pub src_dir: String,
+    /// npm packages this module imports: (bare specifier, selector); selector `""` = side-effect import.
+    pub npm: Vec<(String, String)>,
+    /// Stylesheets from npm packages (`importSideEffects "pkg/x.css"`).
+    pub npm_css: Vec<String>,
+    /// The module uses the React part of the runtime (Feliz DSL, Elmish, imported components).
+    pub uses_react: bool,
+}
+
+/// `react`, `@scope/pkg/sub`: a package import (resolved from node_modules by the deps step), not a path or URL.
+pub fn is_bare_specifier(path: &str) -> bool {
+    !(path.is_empty() || path.starts_with('.') || path.starts_with('/') || path.contains(':') || path.contains('\\'))
+        && path.split('/').all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// URL of the pre-bundled entry stub of a bare specifier.
+pub fn npm_stub_url(spec: &str) -> String {
+    format!("/_elc/npm/{}.js", spec)
 }
 
 fn is_trivial(s: &str) -> bool {
@@ -113,6 +130,9 @@ impl<'a> Codegen<'a> {
             ce_kinds: Vec::new(),
             tco: None,
             src_dir: String::new(),
+            npm: Vec::new(),
+            npm_css: Vec::new(),
+            uses_react: false,
         }
     }
 
@@ -200,8 +220,13 @@ impl<'a> Codegen<'a> {
     fn js_ref(&mut self, js: &JsRef) -> String {
         match js {
             JsRef::Model(p) => {
-                let mut out = String::from("$");
-                for part in p {
+                let (mut out, rest) = if p.first().map_or(false, |x| &**x == crate::check::sigs::REACT_RUNTIME) {
+                    self.uses_react = true;
+                    (String::from("$R"), &p[1..])
+                } else {
+                    (String::from("$"), &p[..])
+                };
+                for part in rest {
                     if part.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
                         out.push('.');
                         out.push_str(part);
@@ -219,22 +244,88 @@ impl<'a> Codegen<'a> {
                 }
             }
             JsRef::Global(n) => n.clone(),
-            JsRef::Import { selector, path } => {
-                let path = &self.resolve_import_path(path);
-                let alias = format!("$i{}", self.extra_imports.len());
-                let line = match selector.as_str() {
-                    "default" => format!("import {} from {};", alias, js_str(path)),
-                    "*" => format!("import * as {} from {};", alias, js_str(path)),
-                    sel => format!("import {{ {} as {} }} from {};", sel, alias, js_str(path)),
-                };
-                if let Some(pos) = self.extra_imports.iter().position(|l| *l == line) {
-                    return format!("$i{}", pos);
-                }
-                self.extra_imports.push(line);
-                alias
-            }
+            JsRef::Import { selector, path } | JsRef::Component { selector, path, .. } => self.import_alias(selector, path),
             JsRef::Emit(t) => t.clone(),
         }
+    }
+
+    /// Hoisted `import { sel as $iN } from "path"` (deduplicated); returns the alias.
+    /// A bare package specifier imports the pre-bundled entry stub, whose exports are exactly the selectors used
+    /// (`default`, names, and `$all` for the namespace), recorded in `self.npm` for the deps step.
+    fn import_alias(&mut self, selector: &str, path: &str) -> String {
+        let bare = is_bare_specifier(path);
+        let url = if bare { npm_stub_url(path) } else { self.resolve_import_path(path) };
+        if bare && !self.npm.iter().any(|(p, s)| p == path && s == selector) {
+            self.npm.push((path.to_string(), selector.to_string()));
+        }
+        let alias = format!("$i{}", self.extra_imports.len());
+        let line = match (selector, bare) {
+            ("default", _) => format!("import {} from {};", alias, js_str(&url)),
+            ("*", false) => format!("import * as {} from {};", alias, js_str(&url)),
+            ("*", true) => format!("import {{ $all as {} }} from {};", alias, js_str(&url)),
+            (sel, _) => format!("import {{ {} as {} }} from {};", sel, alias, js_str(&url)),
+        };
+        if let Some(pos) = self.extra_imports.iter().position(|l| *l == line) {
+            return format!("$i{}", pos);
+        }
+        self.extra_imports.push(line);
+        alias
+    }
+
+    /// `importSideEffects path`: a stylesheet is linked (npm ones by the dev server / build), anything else imported.
+    fn side_effect_import(&mut self, path: &str) -> String {
+        let bare = is_bare_specifier(path);
+        if path.ends_with(".css") {
+            if bare {
+                if !self.npm_css.iter().any(|p| p == path) {
+                    self.npm_css.push(path.to_string());
+                }
+                return "undefined".into();
+            }
+            let url = if path.starts_with("./") || path.starts_with("../") { self.resolve_import_path(path) } else { path.to_string() };
+            return format!("$.importCss({})", js_str(&url));
+        }
+        let url = if bare {
+            if !self.npm.iter().any(|(p, s)| p == path && s.is_empty()) {
+                self.npm.push((path.to_string(), String::new()));
+            }
+            npm_stub_url(path)
+        } else {
+            self.resolve_import_path(path)
+        };
+        let line = format!("import {};", js_str(&url));
+        if !self.extra_imports.contains(&line) {
+            self.extra_imports.push(line);
+        }
+        "undefined".into()
+    }
+
+    /// `createElement(Imported, {prop: value, ...})` for a `[<ReactComponent("X", "pkg")>]` binding; `vals[i]` is the
+    /// generated value of `props[i]` (None = optional argument not given).
+    fn component_call(&mut self, js: &JsRef, props: &[PropParam], vals: Vec<Option<String>>) -> String {
+        let comp = self.js_ref(js);
+        self.uses_react = true;
+        if let (Some(p), Some(Some(v))) = (props.first(), vals.first()) {
+            if p.kind == PropKind::Spread {
+                return format!("$R.component({}, {})", comp, v);
+            }
+        }
+        let mut fields = Vec::new();
+        for (p, v) in props.iter().zip(vals) {
+            let Some(v) = v else { continue };
+            let v = match p.kind {
+                PropKind::Plain | PropKind::Spread => v,
+                PropKind::ElemList => format!("$.listToArray({})", v),
+                PropKind::Uncurry(n) => format!("$.u{}({})", n, v),
+                PropKind::OptErase => format!("$.optErase({})", v),
+            };
+            fields.push(format!("{}: {}", prop_key(&p.name), v));
+            // Feliz's compiler plugin passes a `key` prop twice: as React's key and as `$key`
+            if &*p.name == "key" {
+                fields.push(format!("$key: {}", fields.last().unwrap().split_once(": ").unwrap().1));
+            }
+        }
+        format!("$R.component({}, {{{}}})", comp, fields.join(", "))
     }
 
     /// `./x.js` / `../x.js` are relative to the source file; they are served from the project root.
@@ -282,6 +373,9 @@ impl<'a> Codegen<'a> {
         }
         let mut out = String::new();
         out.push_str(&format!("// {}\nimport * as $ from \"/_elc/runtime.js\";\n", stem));
+        if self.uses_react {
+            out.push_str("import * as $R from \"/_elc/react.js\";\n");
+        }
         for (f, alias) in &self.file_imports {
             out.push_str(&format!("import * as {} from \"/m/{}.js\";\n", alias, self.stems[(*f - self.base) as usize]));
         }
@@ -357,7 +451,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn is_external(attrs: &[Attr]) -> bool {
-        attrs.iter().any(|a| matches!(a.name.as_str(), "Emit" | "Import" | "ImportDefault" | "ImportAll" | "Global"))
+        crate::check::sigs::has_external_attr(attrs)
     }
 
     fn top_binding(&mut self, b: &Binding, prefix: &[Sym], out: &mut Block) {
@@ -1376,6 +1470,10 @@ impl<'a> Codegen<'a> {
                 let _ = last_required;
                 ordered.pop();
             }
+            if let JsRef::Component { props, .. } = &call.sig.js {
+                let vals = props.iter().map(|p| ordered.get(p.arg as usize).filter(|v| *v != "undefined").cloned()).collect();
+                return self.component_call(&call.sig.js, props, vals);
+            }
             return match &call.sig.js {
                 JsRef::Emit(t) => self.emit_template(t, &ordered),
                 j => {
@@ -1449,6 +1547,52 @@ impl<'a> Codegen<'a> {
     }
 
     fn apply_expr(&mut self, f: &Expr, args: Vec<&Expr>, b: &mut Block) -> String {
+        if let (ExprKind::Ident(path), Some(ResEntry { res: Res::Value(info), consumed })) = (&f.kind, self.chk.res.get(&f.id).cloned()) {
+            if consumed == path.parts.len() {
+                // `import "x" "pkg"` / `importDefault` / `importAll` / `importSideEffects`: static imports (literal arguments)
+                if let JsRef::Model(p) = &info.js {
+                    let lits: Vec<String> = args.iter().filter_map(|a| if let ExprKind::Lit(Lit::Str(s)) = &a.kind { Some(s.clone()) } else { None }).collect();
+                    if p.len() == 2 && &*p[0] == "JsInterop" && lits.len() == args.len() {
+                        match (&*p[1], lits.as_slice()) {
+                            ("import", [sel, path]) => return self.import_alias(sel, path),
+                            ("importDefault", [path]) => return self.import_alias("default", path),
+                            ("importAll", [path]) => return self.import_alias("*", path),
+                            ("importSideEffects", [path]) => return self.side_effect_import(path),
+                            _ => {}
+                        }
+                    }
+                }
+                // imported React component bound with `let`: one argument per curried parameter
+                if let JsRef::Component { props, .. } = &info.js {
+                    let mut vals = Vec::new();
+                    let mut tuples: HashMap<u8, String> = HashMap::new();
+                    for p in props.iter() {
+                        let Some(a) = args.get(p.arg as usize) else { vals.push(None); continue };
+                        let v = match p.elem {
+                            None => self.expr(a, b),
+                            Some(j) => match &a.kind {
+                                ExprKind::Tuple(items) if (j as usize) < items.len() => self.expr(&items[j as usize], b),
+                                _ => {
+                                    let t = match tuples.get(&p.arg) {
+                                        Some(t) => t.clone(),
+                                        None => {
+                                            let v = self.expr(a, b);
+                                            let t = self.tmp();
+                                            b.push(format!("const {} = {};", t, v));
+                                            tuples.insert(p.arg, t.clone());
+                                            t
+                                        }
+                                    };
+                                    format!("{}[{}]", t, j)
+                                }
+                            },
+                        };
+                        vals.push(Some(v));
+                    }
+                    return self.component_call(&info.js, props, vals);
+                }
+            }
+        }
         // union case constructor applied to (possibly tupled) arguments
         if let ExprKind::Ident(path) = &f.kind {
             if let Some(ResEntry { res: Res::Case { idx, nfields, .. }, consumed }) = self.chk.res.get(&f.id).cloned() {
