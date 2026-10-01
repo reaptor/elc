@@ -79,8 +79,9 @@ fn main() {
             server::run(dir, port);
         }
         "build" => {
-            let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
+            let dir = PathBuf::from(args.get(2).filter(|a| !a.starts_with("--")).map(|s| s.as_str()).unwrap_or("."));
             let out = PathBuf::from(args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).map(|s| s.as_str()).unwrap_or("dist"));
+            let minify = !args.iter().any(|a| a == "--no-minify");
             let proj = match project::load(&dir) {
                 Ok(p) => p,
                 Err(e) => {
@@ -111,13 +112,39 @@ fn main() {
                     }
                 }
             };
-            std::fs::create_dir_all(out.join("m")).unwrap();
-            std::fs::create_dir_all(out.join("_elc")).unwrap();
-            for (f, o) in d.files.iter().zip(res.outputs.iter()) {
-                std::fs::write(out.join("m").join(format!("{}.js", f.stem)), o.js.as_ref().unwrap()).unwrap();
+            let entry = d.files.last().map(|f| f.stem.clone()).unwrap_or_default();
+            // the compiled modules and the elc runtime become one minified module, bundled with Rolldown too
+            let app = if minify && !d.files.is_empty() {
+                let modules: Vec<(&str, &str)> = d.files.iter().zip(res.outputs.iter()).map(|(f, o)| (f.stem.as_str(), o.js.as_deref().unwrap())).collect();
+                match deps::bundle_app(&proj.root, &modules, &entry) {
+                    Ok(a) => Some(a),
+                    Err(errs) => {
+                        let ds = d.deps_diagnostics(&errs);
+                        print!("{}", d.render_deps(&ds, true));
+                        eprintln!("{} error(s); nothing written", ds.len());
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
+            // m/ and the runtime files are elc's own output: drop what an earlier build (of either kind) left there
+            let _ = std::fs::remove_dir_all(out.join("m"));
+            for (name, _) in assets::RUNTIME_FILES {
+                let _ = std::fs::remove_file(out.join("_elc").join(name));
             }
-            for (name, text) in assets::RUNTIME_FILES {
-                std::fs::write(out.join("_elc").join(name), text).unwrap();
+            std::fs::create_dir_all(out.join("m")).unwrap();
+            match &app {
+                Some(a) => copy_dir(&a.dir.join("m"), &out.join("m")),
+                None => {
+                    std::fs::create_dir_all(out.join("_elc")).unwrap();
+                    for (f, o) in d.files.iter().zip(res.outputs.iter()) {
+                        std::fs::write(out.join("m").join(format!("{}.js", f.stem)), o.js.as_ref().unwrap()).unwrap();
+                    }
+                    for (name, text) in assets::RUNTIME_FILES {
+                        std::fs::write(out.join("_elc").join(name), text).unwrap();
+                    }
+                }
             }
             copy_static(&proj.root, &proj.root, &out);
             let npm_out = out.join("_elc").join("npm");
@@ -125,12 +152,14 @@ fn main() {
             if let Some(dep) = &deps {
                 copy_dir(&dep.dir, &npm_out);
             }
-            let entry = d.files.last().map(|f| f.stem.clone()).unwrap_or_default();
             let user_index = proj.root.join("index.html");
             let html = std::fs::read_to_string(&user_index).unwrap_or_else(|_| assets::default_index_html(&entry, false));
             let html = assets::inject_css_links(&html, deps.as_ref().map_or(&[][..], |dp| &dp.css[..]));
             std::fs::write(out.join("index.html"), html).unwrap();
-            eprintln!("wrote {} file(s) to {}", d.files.len(), out.display());
+            match &app {
+                Some(a) => eprintln!("wrote {} module(s) as m/{}.js ({:.1} kB, minified) to {}", d.files.len(), entry, a.bytes as f64 / 1000.0, out.display()),
+                None => eprintln!("wrote {} file(s) to {}", d.files.len(), out.display()),
+            }
         }
         "parse" => {
             let src = std::fs::read_to_string(&args[2]).unwrap();
@@ -147,7 +176,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "elc — a fast F# (subset) to JavaScript compiler\n\nusage:\n  elc new <dir>                 create a project\n  elc dev [dir] [--port N]      dev server with live error overlay and hot update\n  elc build [dir] [--out dist]  compile to static files\n  elc check <dir|file.fs>       type-check only\n  elc bench [--files N --fns M] benchmark the compiler on a synthetic project"
+                "elc — a fast F# (subset) to JavaScript compiler\n\nusage:\n  elc new <dir>                 create a project\n  elc dev [dir] [--port N]      dev server with live error overlay and hot update\n  elc build [dir] [--out dist]  compile to static files, bundled and minified (--no-minify: one file per module)\n  elc check <dir|file.fs>       type-check only\n  elc bench [--files N --fns M] benchmark the compiler on a synthetic project"
             );
         }
     }

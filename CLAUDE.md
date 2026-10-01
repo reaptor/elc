@@ -44,7 +44,8 @@ src/check/
 src/codegen.rs              typed AST -> ES module text (Dest::{Return,Var,Stmt,Comp}, self tail calls -> loops, async/await);
                             package imports -> /_elc/npm/<spec>.js stubs, imported component calls, records NpmUses
 src/deps.rs                 npm pre-bundling: entry stubs + generated rolldown.config.mjs, run via node/bun, cache
-                            .elc/deps/<hash>-dev|prod, CSS copying/linking, Elm-style errors (DepsError -> driver)
+                            .elc/deps/<hash>-dev|prod, CSS copying/linking, Elm-style errors (DepsError -> driver);
+                            `bundle_app`: the minified production bundle of the compiled modules + runtime (`elc build`)
 src/driver.rs               build pipeline + incremental caches (parse cache, per-file signature snapshots, check cache)
 src/server.rs               dev server: HTTP + SSE + notify watcher, module content versioning, hot-swap metadata,
                             serves /_elc/npm/ from the deps dir, reloads when the deps hash changes
@@ -84,7 +85,11 @@ examples/                   counter, todo, interop, colorpicker (npm react-color
    file's `NpmUses` (+ react/react-dom stubs for `$R`) -> `deps::ensure` -> `.elc/deps/<hash>-<mode>/` (reused while
    imports, package.json, lockfiles, rolldown version and mode are unchanged). Errors point at the string literal
    naming the package/export (`Driver::locate_literal`).
-6. Dev server: SSE `/_elc/events` + `/_elc/status` JSON (`ok` with `entryUrl`/`hot`/`reload`, or `error` with diagnostics);
+6. `elc build` (src/main.rs): after the npm step, `deps::bundle_app` stages the compiled modules + runtime files in
+   `.elc/build-src/` and runs Rolldown again (`minify: true`; `/_elc/npm/*`, URLs and bare specifiers external; `/m/`,
+   `/_elc/` and root-absolute local JS resolved by an inline plugin) -> one `dist/m/<Entry>.js`, so the page's
+   `<script src="/m/<Entry>.js">` is unchanged. `--no-minify` writes the modules + runtime files unbundled instead.
+7. Dev server: SSE `/_elc/events` + `/_elc/status` JSON (`ok` with `entryUrl`/`hot`/`reload`, or `error` with diagnostics);
    modules are served with content-hash-versioned imports (`/m/X.js?v=…`); client dynamic-imports the new entry and
    `Program.run` swaps update/view keeping the model (`hot:"swap"`) or restarts (`"restart"`, when type declarations
    changed); a changed npm bundle forces `reload` (never two React instances in one page).
@@ -100,7 +105,7 @@ chars are 1-char strings (`int 'a'` special-cased in codegen).
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build --release
-elc new <dir> | dev [dir] [--port N] | build [dir] [--out dist] | check <dir|file.fs> | bench [--files N --fns M]
+elc new <dir> | dev [dir] [--port N] | build [dir] [--out dist] [--no-minify] | check <dir|file.fs> | bench [--files N --fns M]
 ```
 
 ## Testing (run all before finishing a change)
@@ -109,6 +114,7 @@ elc new <dir> | dev [dir] [--port N] | build [dir] [--out dist] | check <dir|fil
 cargo test                                   # tests/integration.rs: error fixtures, cases + examples must compile
 node --test tests/runtime/*.test.mjs         # runtime unit tests
 scripts/run-cases.sh [case ...]              # differential vs `dotnet fsi` (fsi run with invariant globalization)
+MINIFY=1 scripts/run-cases.sh                # the same cases through the minified `elc build` bundle
 scripts/err-oracle.sh                        # does real F# also reject each tests/err fixture? (elc may only be stricter)
 scripts/fable-check.sh                       # real Fable compiles the examples
 python3 scripts/conformance.py && (cd scripts/oracle && dotnet build)   # models vs real Feliz/Elmish/FSharp.Core
@@ -148,7 +154,9 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
   Feliz (all `Html`/`prop`/`style`/`length` generated), Elmish `Program.mkProgram/mkSimple/run`, `Cmd.*` incl. `OfFunc/OfAsync/OfPromise`,
   Fable.Core `Emit/Import/ImportDefault/ImportAll/Global/Erase`, `jsNative`, `!!`.
 - Performance (release): 97k lines / 200 files cold ≈ 45 ms; body edit ≈ 2.5 ms; public-signature change ≈ 7.5 ms; no-op ≈ 1.4 ms.
-- Tests: 3 cargo integration tests (29 error fixtures) + deps unit tests, 38 runtime tests, 15 differential cases all
+- `elc build`: one minified, tree-shaken bundle of the user modules + runtime (Rolldown; ~51-56 kB for the examples
+  instead of ~85 kB in 8+ files), verified in the browser for all four examples and with bun, npm and pnpm.
+- Tests: 4 cargo integration tests (29 error fixtures; the build test needs the examples' node_modules) + deps unit tests, 38 runtime tests, 15 differential cases all
   green; examples verified with elc (dev + build, in the browser), `dotnet build` and real Fable.
 
 ## Known limitations
@@ -157,7 +165,7 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
   units of measure, `seq`/`Seq`, BCL/.NET APIs (`System.*`), SRTP, React hooks / function components / context /
   `React.*` API (only `React.Imported()` is modelled), `ReactLegacy.createElement`, `use`.
 - npm: relative `.jsx`/`.tsx` component files are not compiled (only `.js`); non-CSS assets imported from package JS
-  (`import logo from "./x.svg"`) fail to bundle; the deps bundle for `elc build` is minified but user modules are not.
+  (`import logo from "./x.svg"`) fail to bundle.
 - Option erasure/uncurrying happen only at imported-component call sites; other `[<Import>]` calls pass elc values
   (curried functions, `{$:tag}` options) as they are. Relative `[<Import>]` paths resolve against the *using* file.
 - Elmish: no `Program.withSubscription`/`Sub` yet; no `Cmd.ofEffect`; `Program.withReactBatched/Synchronous` only.
@@ -165,8 +173,9 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
   creates no closures); mutually recursive functions can still overflow the stack.
 - `Html.fragment`/`React.Fragment` are not modelled (runtime-only `Html.fragment` exists); SVG is rendered by React.
 - Structural `%A`/`show` output is best-effort; `string` on records/unions is not F#-exact; float formatting follows JS.
-- `elc build` output is unbundled ES modules + copied static files (no minification/bundling, no npm resolution —
-  bare imports are left to the page's import map).
+- `elc build` output is one minified module (user modules + runtime) + the npm bundle + copied static files: no source
+  maps, no content-hashed file names, CSS is not minified, and bare imports inside local `.js` files are left to the
+  page's import map. Minifying needs Rolldown + node/bun even without npm imports (`--no-minify` does not).
 - Only macOS was used for development/testing (notify/fsevents); Linux/Windows untested.
 - Type checking of union/record *members*, `inline`, `[<StringEnum>]` and `[<Erase>]` unions is not implemented
   (`StringEnum` attribute is parsed but has no special typing/codegen).
@@ -190,8 +199,8 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
 5. **Diagnostics:** warnings channel in the overlay (redundant patterns are warnings but are not shown), multi-line
    snippets, suggested annotation text (infer and print the missing signature), "did you mean" for union cases in expressions,
    related-location notes (e.g. "defined here").
-6. **Tooling:** LSP server reusing the checker (hover types, go to definition); `elc fmt`; production `elc build` with
-   bundling/minification and source maps; Windows/Linux CI.
+6. **Tooling:** LSP server reusing the checker (hover types, go to definition); `elc fmt`; source maps and content-hashed
+   file names for `elc build`; Windows/Linux CI.
 7. **Hot-swap refinements:** preserve state across type-declaration changes when fields are only added, CSS hot reload
    without full page refresh, module-level side-effect cleanup.
 8. **Hardening:** fuzz the parser against `dotnet fsc` (accept/reject differential on generated programs), grow
@@ -209,9 +218,11 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
 - dotnet `fsi` formats floats with the current culture: run with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` (the scripts do).
 - Generated/derived artifacts live in `scripts/oracle/` (html_dump.txt, feliz_generated.*); `bin/obj/` are git-ignored.
 - `.elc/` (per project) is the npm bundle cache (`deps/<hash>-dev|prod`, `deps-src/` stubs + generated
-  rolldown.config.mjs); it is safe to delete. Rolldown 1.x: entry paths must be absolute/`./`, it no longer bundles CSS
+  rolldown.config.mjs) plus the staging of `elc build`'s app bundle (`build-src/`, `build-out/`); it is safe to delete. Rolldown 1.x: entry paths must be absolute/`./`, it no longer bundles CSS
   (our inline plugin turns `.css` into empty modules and reports them in evaluation order), `transform.define` sets
   `process.env.NODE_ENV`, `onLog` escalates UNRESOLVED_IMPORT to an error.
+- Rolldown is run as `node <rolldown pkg>/<bin from its package.json>`, never `node_modules/.bin/rolldown`: under pnpm
+  (and on Windows) that is a shell shim, which node cannot run. Verified with bun, npm and pnpm.
 - The signature hash of a binding includes its JsRef, so changing an `[<Import>]`/`[<ReactComponent>]` path recompiles
   the files that use it.
 - Memory notes for this project also exist in `/Users/klofberg/.claude/projects/-Users-klofberg-Projects-elc/memory/`.

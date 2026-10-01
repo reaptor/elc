@@ -1,11 +1,16 @@
 #!/bin/bash
 # Differential test: compile each tests/cases/*.fs with elc, run in node, and compare with `dotnet fsi`.
 # usage: scripts/run-cases.sh [case-name ...]
+# MINIFY=1 runs the minified production bundle instead of the unbundled modules (borrows the Rolldown installed in
+# examples/counter/node_modules: run `bun install` there first).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ELC="$ROOT/target/debug/elc"
 [ -x "$ELC" ] || ELC="$ROOT/target/release/elc"
 TMP="$(mktemp -d)"
+MINIFY="${MINIFY:-}"
+NM="$ROOT/examples/counter/node_modules"
+if [ -n "$MINIFY" ] && [ ! -d "$NM/rolldown" ]; then echo "MINIFY=1 needs $NM/rolldown (run \`bun install\` in examples/counter)"; exit 2; fi
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
   for f in "$ROOT"/tests/cases/*.fs; do cases+=("$(basename "$f" .fs)"); done
@@ -18,7 +23,9 @@ for c in "${cases[@]}"; do
   cat > "$dir/P.fsproj" <<XML
 <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup><ItemGroup><Compile Include="src/$c.fs" /></ItemGroup></Project>
 XML
-  if ! "$ELC" build "$dir" --out "$dir/dist" > "$dir/elc.log" 2>&1; then
+  flags=(--no-minify)
+  if [ -n "$MINIFY" ]; then flags=(); ln -s "$NM" "$dir/node_modules"; fi
+  if ! "$ELC" build "$dir" --out "$dir/dist" ${flags[@]+"${flags[@]}"} > "$dir/elc.log" 2>&1; then
     echo "FAIL $c (elc build)"; sed 's/\x1b\[[0-9;]*m//g' "$dir/elc.log" | head -30; fail=$((fail+1)); continue
   fi
   stem="$(echo "${c:0:1}" | tr a-z A-Z)${c:1}"

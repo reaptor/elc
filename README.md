@@ -48,7 +48,7 @@ cargo build --release
 ./target/release/elc new my-app && cd my-app
 bun install             # or: npm install  (react, react-dom, rolldown)
 elc dev                 # http://localhost:3000 — errors appear in the browser overlay, saves hot-update
-elc build --out dist    # static files
+elc build --out dist    # static files: one minified bundle (--no-minify: one file per module)
 elc check src/App.fs    # type-check only (needs no node_modules)
 ```
 
@@ -112,6 +112,12 @@ import (and `importSideEffects "pkg/styles.css"`) are copied next to it and link
 the same with production React, minified. Missing packages, exports or tools are reported like compile errors, at the
 string in your F# source that names them.
 
+**Production build.** `elc build` runs Rolldown once more over the compiled modules and elc's runtime: `dist/m/<Entry>.js`
+is a single minified, tree-shaken module (local `.js` files that you `[<Import>]` are bundled in), next to the npm
+bundle in `dist/_elc/npm/` and your static files. So `elc build` needs `rolldown` and `node`/`bun` even for a project
+without npm imports; `elc build --no-minify` writes one readable module per F# file plus the runtime instead and needs
+neither. Works with bun, npm, pnpm and yarn (`node_modules` layouts; not Yarn PnP).
+
 ## Errors
 
 Elm-style, all errors of a save at once, with carets, expected/actual types, *did you mean*, and hints:
@@ -153,6 +159,7 @@ elc passes React the same props Feliz does.
 cargo test                      # error fixtures (tests/err), semantic cases and examples must compile
 node --test tests/runtime/*.test.mjs   # runtime (core, Feliz DSL, Elmish) with a fake React and DOM
 scripts/run-cases.sh            # differential: compile tests/cases/*.fs, run in node, compare with `dotnet fsi`
+MINIFY=1 scripts/run-cases.sh   # the same, through the minified production bundle
 scripts/err-oracle.sh           # does real F# also reject each tests/err fixture? (elc may only be stricter)
 scripts/fable-check.sh          # the examples compile with the real Fable compiler
 python3 scripts/conformance.py && (cd scripts/oracle && dotnet build)   # models vs real Feliz/Elmish
