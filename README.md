@@ -1,7 +1,7 @@
 # elc — a fast F# → JavaScript dev compiler
 
 `elc` compiles a **strict subset of F#** to JavaScript and runs a dev server that shows compile errors in
-the terminal *and* in the browser, updating on every save. It is written in Rust and needs no dotnet; it compiles
+the terminal *and* in the browser, updating on every save. It is written in Rust and needs no dotnet or node; it compiles
 ~100 000 lines in ~45 ms, and editing a function body is re-checked and hot-swapped in ~2 ms.
 
 The same project also builds with the standard toolchain: the source is valid F# that uses the real
@@ -46,7 +46,7 @@ Program.mkProgram init update view
 ```bash
 cargo build --release
 ./target/release/elc new my-app && cd my-app
-bun install             # or: npm install  (react, react-dom, rolldown)
+bun install             # or: npm install  (react, react-dom)
 elc dev                 # http://localhost:3000 — errors appear in the browser overlay, saves hot-update
 elc build --out dist    # static files: one minified bundle (--no-minify: one file per module)
 elc check src/App.fs    # type-check only (needs no node_modules)
@@ -54,7 +54,7 @@ elc check src/App.fs    # type-check only (needs no node_modules)
 
 `elc` reads the compile order from the project's real `.fsproj` (`<Compile Include="..."/>`); package
 references are ignored (they exist for the real toolchain). npm packages come from the project's `package.json` /
-`node_modules`; `elc dev`/`elc build` need `node` or `bun` on the PATH to run the bundler.
+`node_modules`: install them with bun or npm. elc itself runs no JavaScript: the bundler (Rolldown) is part of the binary.
 
 ## Rules of the language
 
@@ -104,19 +104,18 @@ erased (`Some x` → `x`, `None` → `undefined`), and a `children: ReactElement
 Other list-typed props are rejected (use an array). See `examples/colorpicker`.
 
 **How packages reach the browser.** Like Vite's dependency pre-bundling, elc collects the package imports of the
-compiled modules (plus React for the Feliz/Elmish runtime) and bundles them once with **Rolldown** (the project's
-`rolldown` devDependency) into `.elc/deps/<hash>/`, served as `/_elc/npm/<package>.js`. Each package gets an entry
-that exports exactly what is imported, and shared code (React) ends up in one chunk. The bundle is reused until the
-imports, `package.json`, the lockfile or Rolldown change; a new bundle reloads the page. Stylesheets that packages
-import (and `importSideEffects "pkg/styles.css"`) are copied next to it and linked into the page. `elc build` does
-the same with production React, minified. Missing packages, exports or tools are reported like compile errors, at the
+compiled modules (plus React for the Feliz/Elmish runtime) and bundles them once with **Rolldown**, the bundler Vite
+uses, which is linked into elc as a Rust library, into `.elc/deps/<hash>/`, served as `/_elc/npm/<package>.js`. Each
+package gets an entry that exports exactly what is imported, and shared code (React) ends up in one chunk. The bundle
+is reused until the imports, `package.json` or the lockfile change; a new bundle reloads the page. Stylesheets that
+packages import (and `importSideEffects "pkg/styles.css"`) are copied next to it and linked into the page. `elc build`
+does the same with production React, minified. Missing packages and exports are reported like compile errors, at the
 string in your F# source that names them.
 
 **Production build.** `elc build` runs Rolldown once more over the compiled modules and elc's runtime: `dist/m/<Entry>.js`
 is a single minified, tree-shaken module (local `.js` files that you `[<Import>]` are bundled in), next to the npm
-bundle in `dist/_elc/npm/` and your static files. So `elc build` needs `rolldown` and `node`/`bun` even for a project
-without npm imports; `elc build --no-minify` writes one readable module per F# file plus the runtime instead and needs
-neither. Works with bun, npm, pnpm and yarn (`node_modules` layouts; not Yarn PnP).
+bundle in `dist/_elc/npm/` and your static files. `elc build --no-minify` writes one readable module per F# file plus
+the runtime instead. Packages installed with bun, npm, pnpm or yarn work (`node_modules` layouts; not Yarn PnP).
 
 ## Errors
 
@@ -144,6 +143,7 @@ src/driver.rs               incremental build: cached parses, signature snapshot
 src/server.rs               dev server: HTTP + SSE, file watcher, versioned modules, hot swap, error overlay
 models/*.fs                 F# models (jsNative bodies) of FSharp.Core / Feliz / Elmish / Fable.Core, parsed by elc itself
 src/deps.rs                 npm packages: entry stubs + Rolldown pre-bundling, cache, stylesheets, diagnostics
+src/bundler.rs              Rolldown as a Rust library (pinned to one exact version): the two builds and their plugins
 runtime/*.js                core (lists, equality, sprintf…), Feliz DSL on React, Elmish loop, dev client
 docs/REPR.md                JS value representation contract
 ```

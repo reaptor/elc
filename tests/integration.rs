@@ -78,27 +78,20 @@ fn examples_compile() {
     }
 }
 
-fn on_path(exe: &str) -> bool {
-    std::env::var_os("PATH").map_or(false, |p| std::env::split_paths(&p).any(|d| d.join(exe).is_file()))
-}
-
 /// `elc build` bundles the modules and the runtime into one minified module; `--no-minify` writes them one by one.
-/// Needs the examples' npm packages (`bun install`) and node or bun, so it is skipped without them.
+/// Needs the examples' npm packages (`bun install`), so an example is skipped without them. The bundler is linked into
+/// elc: no JavaScript runtime is on the PATH of these builds.
 #[test]
 fn build_minifies_examples() {
-    if !(on_path("node") || on_path("bun")) {
-        eprintln!("skipped: neither node nor bun is on the PATH");
-        return;
-    }
     let tmp = std::env::temp_dir().join(format!("elc-build-test-{}", std::process::id()));
     for ex in ["counter", "interop"] {
         let dir = root().join("examples").join(ex);
-        if !dir.join("node_modules").join("rolldown").is_dir() {
+        if !dir.join("node_modules").join("react").is_dir() {
             eprintln!("skipped {}: its npm packages are not installed", ex);
             continue;
         }
         let build = |out: &Path, extra: &[&str]| {
-            let res = elc().arg("build").arg(&dir).arg("--out").arg(out).args(extra).output().unwrap();
+            let res = elc().arg("build").arg(&dir).arg("--out").arg(out).args(extra).env("PATH", "").output().unwrap();
             let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
             assert!(res.status.success(), "building example {} failed:\n{}", ex, combined);
         };
@@ -126,5 +119,28 @@ fn build_minifies_examples() {
             assert!(min.contains("Hello from JavaScript"), "interop: the local greet.js is bundled in");
         }
     }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A project without npm imports has no node_modules at all, and still builds to one minified module.
+#[test]
+fn build_minifies_without_node_modules() {
+    let tmp = std::env::temp_dir().join(format!("elc-plain-build-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::write(tmp.join("P.fsproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"src/App.fs\" /></ItemGroup></Project>").unwrap();
+    std::fs::write(tmp.join("src/App.fs"), "module App\n\nprintfn \"%d\" (List.sum [ 1; 2; 3 ])\n").unwrap();
+    let res = elc().arg("build").arg(&tmp).arg("--out").arg(tmp.join("dist")).env("PATH", "").output().unwrap();
+    let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
+    assert!(res.status.success(), "the build failed:\n{}", combined);
+    let min = std::fs::read_to_string(tmp.join("dist/m/App.js")).unwrap();
+    assert!(!min.contains("/_elc/") && min.lines().count() <= 2, "one minified module with the runtime inlined:\n{}", min);
+    assert!(!tmp.join("dist/_elc/core.js").exists() && !tmp.join("dist/_elc/npm").exists(), "nothing else is shipped");
+
+    // a module the bundler cannot find is reported as an elc diagnostic
+    std::fs::write(tmp.join("src/App.fs"), "module App\n\nopen Fable.Core\n\n[<Import(\"x\", \"../missing.js\")>]\nlet x : string = jsNative\n\nprintfn \"%s\" x\n").unwrap();
+    let res = elc().arg("build").arg(&tmp).arg("--out").arg(tmp.join("dist")).env("PATH", "").output().unwrap();
+    let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
+    assert!(!res.status.success() && combined.contains("BUNDLING FAILED") && combined.contains("missing.js"), "expected a bundling error:\n{}", combined);
     let _ = std::fs::remove_dir_all(&tmp);
 }

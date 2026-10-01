@@ -1,10 +1,11 @@
 //! npm dependencies: the packages that compiled modules import (and React, for the Feliz/Elmish runtime) are pre-bundled
-//! into browser-ready ES modules with Rolldown, the bundler Vite uses. Like Vite's dependency pre-bundling, one Rolldown
-//! run bundles a generated entry stub per package specifier, so shared code (React) ends up in one shared chunk. The result
-//! is cached in `.elc/deps/<hash>/` until the imports, package.json, the lockfile, Rolldown's version or the mode change.
+//! into browser-ready ES modules with Rolldown, the bundler Vite uses, which is linked into elc (`bundler.rs`). Like
+//! Vite's dependency pre-bundling, one Rolldown run bundles a generated entry stub per package specifier, so shared code
+//! (React) ends up in one shared chunk. The result is cached in `.elc/deps/<hash>/` until the imports, package.json, the
+//! lockfile, Rolldown's version or the mode change.
 //!
 //! Compiled modules import `/_elc/npm/<specifier>.js`; each stub re-exports exactly the selectors that are used (`default`,
-//! names, and `$all` for a namespace import). Rolldown does not bundle CSS: an inline plugin records the stylesheets that
+//! names, and `$all` for a namespace import). Rolldown does not bundle CSS: a plugin records the stylesheets that
 //! packages import (and `importSideEffects "pkg/x.css"`), and elc copies them next to the bundle and links them in order.
 //!
 //! `elc build` runs Rolldown a second time (`bundle_app`): the compiled modules and the elc runtime become one minified
@@ -13,10 +14,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-/// Bump when the generated stubs/config change shape, so old caches are not reused.
-const FORMAT: u32 = 1;
+use crate::bundler;
+
+/// Bump when the generated stubs or the bundler's options change shape, so old caches are not reused.
+const FORMAT: u32 = 2;
 /// Input name of the stub that imports the npm stylesheets (`importSideEffects "pkg/x.css"`).
 const CSS_ENTRY: &str = "$css";
 
@@ -107,11 +109,6 @@ fn find_package(nms: &[PathBuf], name: &str) -> Option<PathBuf> {
     nms.iter().map(|nm| nm.join(name)).find(|d| d.join("package.json").is_file())
 }
 
-fn on_path(exe: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).map(|d| d.join(exe)).find(|p| p.is_file())
-}
-
 fn is_js_ident(s: &str) -> bool {
     let mut cs = s.chars();
     matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_' || c == '$') && cs.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
@@ -121,60 +118,8 @@ fn js_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_default()
 }
 
-fn install_hint(pkgs: &str, dev: bool) -> String {
-    let d = if dev { " -d" } else { "" };
-    let n = if dev { " -D" } else { "" };
-    format!("Run `bun add{} {}` (or `npm install{} {}`) in the project directory.", d, pkgs, n, pkgs)
-}
-
-/// The project's Rolldown and the JavaScript runtime that runs its command line.
-struct Rolldown {
-    runner: PathBuf,
-    cli: PathBuf,
-    version: String,
-}
-
-/// The script a package's `bin` field names for the command `name`.
-fn bin_script(package_json: &serde_json::Value, name: &str) -> Option<String> {
-    match &package_json["bin"] {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Object(m) => m.get(name).or_else(|| m.values().next()).and_then(|v| v.as_str()).map(String::from),
-        _ => None,
-    }
-}
-
-/// `job` is what Rolldown is needed for ("elc bundles ... with Rolldown").
-fn locate_rolldown(nms: &[PathBuf], job: &str) -> Result<Rolldown, Vec<DepsError>> {
-    let mut errs = Vec::new();
-    let pkg = find_package(nms, "rolldown");
-    if pkg.is_none() {
-        errs.push(DepsError::new("ROLLDOWN NOT INSTALLED", format!("{} with Rolldown, but it is not installed in node_modules.", job)).hint(install_hint("rolldown", true)));
-    }
-    let runner = on_path("node").or_else(|| on_path("bun"));
-    if runner.is_none() {
-        errs.push(DepsError::new("NO JAVASCRIPT RUNTIME", "Rolldown's command line needs `node` or `bun`, and neither is on the PATH.").hint("Install Node.js or Bun."));
-    }
-    let (Some(pkg), Some(runner)) = (pkg, runner) else { return Err(errs) };
-    let json = std::fs::read_to_string(pkg.join("package.json")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).unwrap_or_default();
-    let version = json["version"].as_str().unwrap_or_default().to_string();
-    // Not `node_modules/.bin/rolldown`: that is a link to this script under bun/npm/yarn, but a shell wrapper under pnpm
-    // (and on Windows), which node cannot run.
-    let cli = pkg.join(bin_script(&json, "rolldown").unwrap_or_else(|| "bin/cli.mjs".into()));
-    Ok(Rolldown { runner, cli, version })
-}
-
-/// Run Rolldown with a generated config; a failed run becomes diagnostics titled `title` ("could not bundle `what`").
-fn run_rolldown(rd: &Rolldown, root: &Path, config: &Path, reqs: &Requirements, title: &'static str, what: &str) -> Result<(), Vec<DepsError>> {
-    let res = Command::new(&rd.runner).arg(&rd.cli).arg("-c").arg(config).current_dir(root).env("NO_COLOR", "1").env("FORCE_COLOR", "0").output();
-    let output = match res {
-        Ok(o) => o,
-        Err(e) => return Err(vec![DepsError::new("CANNOT RUN ROLLDOWN", format!("I could not run `{} {}`: {}", rd.runner.display(), rd.cli.display(), e))]),
-    };
-    if !output.status.success() {
-        let text = clean_output(&format!("{}{}", String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout)));
-        return Err(bundle_errors(&text, reqs, title, what));
-    }
-    Ok(())
+fn install_hint(pkgs: &str) -> String {
+    format!("Run `bun add {}` (or `npm install {}`) in the project directory.", pkgs, pkgs)
 }
 
 /// Make sure `.elc/deps/<hash>/` holds the bundle for `reqs`, running Rolldown if needed.
@@ -182,7 +127,7 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
     let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let nms = node_modules_dirs(root);
     if nms.is_empty() && root.join("package.json").is_file() {
-        return Err(vec![DepsError::new("NPM PACKAGES NOT INSTALLED", "This project's npm packages (React, Rolldown, ...) are not installed yet: there is no node_modules directory.")
+        return Err(vec![DepsError::new("NPM PACKAGES NOT INSTALLED", "This project's npm packages (React, ...) are not installed yet: there is no node_modules directory.")
             .hint("Run `bun install` (or `npm install`) in the project directory.")]);
     }
     let mut errs = Vec::new();
@@ -193,7 +138,7 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
     if react_missing > 0 {
         errs.push(
             DepsError::new("REACT NOT INSTALLED", "The Feliz/Elmish runtime renders with React, but `react` and `react-dom` are not installed in node_modules.")
-                .hint(install_hint("react react-dom", false)),
+                .hint(install_hint("react react-dom")),
         );
     }
     for p in &pkgs {
@@ -203,28 +148,19 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
         errs.push(
             DepsError::new("PACKAGE NOT INSTALLED", format!("The npm package `{}` is imported here, but it is not installed in node_modules.", p))
                 .at(reqs.js.keys().chain(reqs.css.iter()).find(|s| package_name(s) == *p).map(|s| s.as_str()).unwrap_or(p))
-                .hint(install_hint(p, false)),
+                .hint(install_hint(p)),
         );
     }
-    // 2. the bundler and something to run it with
-    let rolldown = match locate_rolldown(&nms, "elc bundles npm packages (including React)") {
-        Ok(rd) => Some(rd),
-        Err(e) => {
-            errs.extend(e);
-            None
-        }
-    };
     if !errs.is_empty() {
         return Err(errs);
     }
-    let rolldown = rolldown.unwrap();
 
-    // 3. cache key
+    // 2. cache key
     let mut h = DefaultHasher::new();
     FORMAT.hash(&mut h);
     reqs.js.hash(&mut h);
     reqs.css.hash(&mut h);
-    rolldown.version.hash(&mut h);
+    bundler::VERSION.hash(&mut h);
     (mode == Mode::Prod).hash(&mut h);
     let mut dirs: Vec<PathBuf> = vec![root.to_path_buf()];
     dirs.extend(nms.iter().filter_map(|nm| nm.parent().map(Path::to_path_buf)));
@@ -245,15 +181,15 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
         return Ok(DepsOut { dir: out, hash, css, bundled: false });
     }
 
-    // 4. stubs + config
+    // 3. entry stubs
     let src = root.join(".elc").join("deps-src").join(&tag);
     let _ = std::fs::remove_dir_all(&src);
-    let mut input = serde_json::Map::new();
+    let mut input: Vec<(String, String)> = Vec::new();
     let mut write = |name: &str, code: String| -> std::io::Result<()> {
         let p = src.join(format!("{}.js", name));
         std::fs::create_dir_all(p.parent().unwrap())?;
         std::fs::write(&p, code)?;
-        input.insert(name.to_string(), serde_json::Value::String(p.to_string_lossy().to_string()));
+        input.push((name.to_string(), p.to_string_lossy().to_string()));
         Ok(())
     };
     let io = |e: std::io::Error| vec![DepsError::new("CANNOT WRITE", format!("I could not write to {}: {}", src.display(), e))];
@@ -285,22 +221,17 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
     let tmp = deps_root.join(format!("{}.tmp{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(io)?;
-    let config = CONFIG
-        .replace("__INPUT__", &serde_json::Value::Object(input).to_string())
-        .replace("__OUT__", &js_str(&tmp.to_string_lossy()))
-        .replace("__CSS_ENTRY__", &js_str(CSS_ENTRY))
-        .replace("__NODE_ENV__", if mode == Mode::Prod { "\"production\"" } else { "\"development\"" })
-        .replace("__MINIFY__", if mode == Mode::Prod { "true" } else { "false" });
-    let config_path = src.join("rolldown.config.mjs");
-    std::fs::write(&config_path, config).map_err(io)?;
+    input.sort();
 
-    // 5. run Rolldown
-    if let Err(errs) = run_rolldown(&rolldown, root, &config_path, reqs, "NPM BUNDLING FAILED", "the npm imports") {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err(errs);
-    }
-    // 6. stylesheets
-    let css_files: Vec<String> = std::fs::read_to_string(tmp.join("css.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    // 4. run Rolldown
+    let css_files = match bundler::bundle_npm(root, &input, &tmp, mode == Mode::Prod, CSS_ENTRY) {
+        Ok(css) => css,
+        Err(failures) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(bundle_errors(&failures, reqs, "NPM BUNDLING FAILED", "the npm imports"));
+        }
+    };
+    // 5. stylesheets
     let mut links = Vec::new();
     let mut copied = BTreeSet::new();
     for f in &css_files {
@@ -317,7 +248,7 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
     }
     let _ = std::fs::write(tmp.join("css-links.json"), serde_json::to_string(&links).unwrap_or_default());
     let _ = std::fs::write(tmp.join(".done"), "");
-    // 7. publish atomically; drop older bundles of the same mode
+    // 6. publish atomically; drop older bundles of the same mode
     let _ = std::fs::remove_dir_all(&out);
     if let Err(e) = std::fs::rename(&tmp, &out) {
         return Err(vec![DepsError::new("CANNOT WRITE", format!("I could not move the bundle into {}: {}", out.display(), e))]);
@@ -418,32 +349,16 @@ fn css_refs(text: &str) -> Vec<String> {
     out
 }
 
-/// Strip colours and Node stack frames from Rolldown's output.
-fn clean_output(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            while let Some(n) = chars.next() {
-                if n.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out.lines().filter(|l| !l.trim_start().starts_with("at ")).collect::<Vec<_>>().join("\n").trim().to_string()
-}
-
-/// Turn a failed Rolldown run into diagnostics, pointing at the package (or imported name) each error is about.
-fn bundle_errors(text: &str, reqs: &Requirements, title: &'static str, what: &str) -> Vec<DepsError> {
-    let blocks: Vec<&str> = text.split("\n\n").filter(|b| b.trim_start().starts_with('[') || b.contains("] ")).collect();
+/// Turn a failed Rolldown run (one rendered message per problem: `[CODE] message`, then a code frame) into diagnostics
+/// titled `title` ("could not bundle `what`"), pointing at the package (or imported name) each error is about.
+fn bundle_errors(failures: &[String], reqs: &Requirements, title: &'static str, what: &str) -> Vec<DepsError> {
     let mut errs = Vec::new();
-    for b in &blocks {
+    for b in failures {
+        let b = b.trim();
         let first = b.lines().next().unwrap_or("").trim();
         let spec = reqs.js.keys().chain(reqs.css.iter()).find(|s| b.contains(&format!("\"{}\"", s)) || b.contains(&format!("'{}'", s)));
-        let rest: String = b.trim().lines().skip(1).collect::<Vec<_>>().join("\n");
+        // the code frame, without the blank line that follows the message
+        let rest: String = b.lines().skip(1).skip_while(|l| l.trim().is_empty()).collect::<Vec<_>>().join("\n");
         let mut e = DepsError::new(title, format!("Rolldown could not bundle {}: {}", what, first));
         if !rest.trim().is_empty() {
             e = e.detail(rest);
@@ -457,7 +372,7 @@ fn bundle_errors(text: &str, reqs: &Requirements, title: &'static str, what: &st
         errs.push(e);
     }
     if errs.is_empty() {
-        errs.push(DepsError::new(title, format!("Rolldown could not bundle {}.", what)).detail(text.to_string()));
+        errs.push(DepsError::new(title, format!("Rolldown could not bundle {}.", what)));
     }
     errs
 }
@@ -475,18 +390,6 @@ pub struct AppBundle {
 /// are bundled in.
 pub fn bundle_app(root: &Path, modules: &[(&str, &str)], entry: &str) -> Result<AppBundle, Vec<DepsError>> {
     let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let rolldown = locate_rolldown(&node_modules_dirs(root), "`elc build` bundles and minifies the compiled modules").map_err(|errs| {
-        let or = "Or pass `--no-minify` to `elc build` to write the modules unbundled.";
-        errs.into_iter()
-            .map(|mut e| {
-                e.hint = Some(match e.hint.take() {
-                    Some(h) => format!("{} {}", h, or),
-                    None => or.to_string(),
-                });
-                e
-            })
-            .collect::<Vec<_>>()
-    })?;
     let src = root.join(".elc").join("build-src");
     let out = root.join(".elc").join("build-out");
     let io = |e: std::io::Error| vec![DepsError::new("CANNOT WRITE", format!("I could not write to {}: {}", src.display(), e))];
@@ -502,16 +405,8 @@ pub fn bundle_app(root: &Path, modules: &[(&str, &str)], entry: &str) -> Result<
         std::fs::write(src.join("_elc").join(name), text).map_err(io)?;
     }
     let url_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    let mut input = serde_json::Map::new();
-    input.insert(entry.to_string(), serde_json::Value::String(format!("{}/m/{}.js", url_path(&src), entry)));
-    let config = APP_CONFIG
-        .replace("__INPUT__", &serde_json::Value::Object(input).to_string())
-        .replace("__STAGE__", &js_str(&url_path(&src)))
-        .replace("__ROOT__", &js_str(&url_path(root)))
-        .replace("__OUT__", &js_str(&url_path(&out)));
-    let config_path = src.join("rolldown.config.mjs");
-    std::fs::write(&config_path, config).map_err(io)?;
-    run_rolldown(&rolldown, root, &config_path, &Requirements::default(), "BUNDLING FAILED", "the compiled modules")?;
+    bundler::bundle_app(&url_path(root), &url_path(&src), entry, &url_path(&out))
+        .map_err(|failures| bundle_errors(&failures, &Requirements::default(), "BUNDLING FAILED", "the compiled modules"))?;
     let bytes = match std::fs::metadata(out.join("m").join(format!("{}.js", entry))) {
         Ok(m) => m.len(),
         Err(e) => return Err(vec![DepsError::new("BUNDLING FAILED", format!("Rolldown did not write m/{}.js: {}", entry, e))]),
@@ -519,77 +414,9 @@ pub fn bundle_app(root: &Path, modules: &[(&str, &str)], entry: &str) -> Result<
     Ok(AppBundle { dir: out, bytes })
 }
 
-const CONFIG: &str = r#"// Generated by elc: pre-bundles the npm packages the compiled modules import (see src/deps.rs).
-import { writeFileSync } from "node:fs";
-const out = __OUT__;
-export default {
-  input: __INPUT__,
-  platform: "browser",
-  preserveEntrySignatures: "strict",
-  transform: { define: { "process.env.NODE_ENV": JSON.stringify(__NODE_ENV__) } },
-  onLog(level, log, handler) {
-    if (log.code === "UNRESOLVED_IMPORT") handler("error", log);
-    else if (level !== "warn") handler(level, log);
-  },
-  plugins: [{
-    name: "elc-css",
-    // Rolldown does not bundle CSS: keep stylesheets as empty modules and report them in evaluation order.
-    load(id) { if (/\.css($|\?)/.test(id)) return { code: "", moduleType: "js", moduleSideEffects: true }; },
-    generateBundle() {
-      const css = [], seen = new Set();
-      const visit = id => {
-        if (seen.has(id)) return;
-        seen.add(id);
-        const info = this.getModuleInfo(id);
-        if (!info) return;
-        for (const d of info.importedIds) visit(d);
-        if (/\.css($|\?)/.test(id)) css.push(id.replace(/\?.*$/, ""));
-      };
-      const entries = [...this.getModuleIds()].filter(id => this.getModuleInfo(id)?.isEntry);
-      const cssEntry = entries.filter(id => id.endsWith("/" + __CSS_ENTRY__ + ".js"));
-      for (const e of [...entries.filter(id => !cssEntry.includes(id)), ...cssEntry]) visit(e);
-      writeFileSync(out + "/css.json", JSON.stringify(css));
-    },
-  }],
-  output: { dir: out, format: "es", entryFileNames: "[name].js", chunkFileNames: "chunks/[name]-[hash].js", minify: __MINIFY__ },
-};
-"#;
-
-const APP_CONFIG: &str = r#"// Generated by elc: bundles and minifies the compiled modules and the elc runtime for `elc build` (see src/deps.rs).
-const stage = __STAGE__, root = __ROOT__;
-export default {
-  input: __INPUT__,
-  platform: "browser",
-  // The pre-bundled npm stubs, URLs and bare specifiers (left to the page's import map) stay as they are written.
-  external: (id, importer, isResolved) => !isResolved && (id.startsWith("/_elc/npm/") || /^[a-z][a-z0-9+.-]+:/i.test(id) || !/^[./]/.test(id)),
-  onLog(level, log, handler) {
-    if (log.code === "UNRESOLVED_IMPORT") handler("error", log);
-    else if (level !== "warn") handler(level, log);
-  },
-  plugins: [{
-    name: "elc-app",
-    // Compiled modules import by URL: /m/<Module>.js, /_elc/<runtime>.js, and project files by their root-absolute path.
-    resolveId(id) {
-      if (id.startsWith(root + "/")) return null;
-      if (id.startsWith("/m/") || id.startsWith("/_elc/")) return stage + id;
-      if (id.startsWith("/")) return root + id;
-    },
-  }],
-  output: { dir: __OUT__, format: "es", entryFileNames: "m/[name].js", chunkFileNames: "m/chunks/[name]-[hash].js", minify: true },
-};
-"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bin_scripts() {
-        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
-        assert_eq!(bin_script(&v(r#"{"bin": {"rolldown": "./bin/cli.mjs"}}"#), "rolldown").as_deref(), Some("./bin/cli.mjs"));
-        assert_eq!(bin_script(&v(r#"{"bin": "cli.js"}"#), "rolldown").as_deref(), Some("cli.js"));
-        assert_eq!(bin_script(&v(r#"{"name": "x"}"#), "rolldown"), None);
-    }
 
     #[test]
     fn package_names() {

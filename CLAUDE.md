@@ -1,11 +1,12 @@
 # elc — F# (subset) → JavaScript dev compiler
 
 `elc` compiles a **strict subset of F#** to JavaScript ES modules and runs a dev server that shows compile
-errors in the terminal and in a browser overlay, updating on every save. Written in Rust; needs no dotnet. UI apps
-render with React from the project's `node_modules` (installed with bun/npm), and npm packages are pre-bundled with
-the project's Rolldown (`elc dev`/`build` need `node` or `bun` on the PATH; `elc check` needs nothing).
+errors in the terminal and in a browser overlay, updating on every save. Written in Rust; needs no dotnet and no
+node/bun. UI apps render with React from the project's `node_modules` (installed with bun/npm), and npm packages are
+pre-bundled with Rolldown, which is linked into the elc binary as a Rust crate (`elc check` needs no node_modules).
 
 Approved design plan: `/Users/klofberg/.claude/plans/create-a-f-lite-lazy-bumblebee.md` (all its milestones are implemented).
+Rolldown-as-a-crate plan (no node/bun, no npm `rolldown`): `/Users/klofberg/.claude/plans/use-rollup-as-a-concurrent-cake.md` (implemented).
 React + npm plan (own vdom -> React, Rolldown pre-bundling, imported components): `/Users/klofberg/.claude/plans/can-we-add-support-snappy-spring.md` (implemented).
 User-facing docs: `README.md`. JS value representation contract: `docs/REPR.md`.
 
@@ -17,8 +18,8 @@ User-facing docs: `README.md`. JS value representation contract: `docs/REPR.md`.
 2. The same project (`.fsproj` + `src/*.fs`) builds with the **real toolchain** (`dotnet build`, `dotnet fable`, real
    Feliz/Elmish/Fable.Core packages) **and** with elc. Under elc those APIs are implemented by our own Feliz DSL and
    Elmish-style loop (`runtime/feliz.js`, `runtime/elmish.js`) rendering with **real React** (react/react-dom from npm;
-   the own vdom was removed at the user's request). npm packages (React included) are bundled by the project's
-   **Rolldown** (src/deps.rs); the elc binary itself still has no JS dependency. `Program.withReactBatched "id"` =
+   the own vdom was removed at the user's request). npm packages (React included) are bundled by **Rolldown**, linked
+   in as a Rust crate (src/bundler.rs, driven by src/deps.rs): elc runs no JavaScript itself. `Program.withReactBatched "id"` =
    mount point; `[<ReactComponent>]` without arguments is ignored; `[<ReactComponent("X", "pkg")>] … = React.Imported()`
    binds an npm component (Feliz 3 style). Hooks and other React APIs stay unsupported (user decision: not for now).
 3. **Inference policy:** full F#-style HM inference inside a file, except that every **non-private top-level
@@ -43,9 +44,12 @@ src/check/
   exhaust.rs                Maranget exhaustiveness/redundancy
 src/codegen.rs              typed AST -> ES module text (Dest::{Return,Var,Stmt,Comp}, self tail calls -> loops, async/await);
                             package imports -> /_elc/npm/<spec>.js stubs, imported component calls, records NpmUses
-src/deps.rs                 npm pre-bundling: entry stubs + generated rolldown.config.mjs, run via node/bun, cache
-                            .elc/deps/<hash>-dev|prod, CSS copying/linking, Elm-style errors (DepsError -> driver);
-                            `bundle_app`: the minified production bundle of the compiled modules + runtime (`elc build`)
+src/deps.rs                 npm pre-bundling: entry stubs, cache .elc/deps/<hash>-dev|prod, CSS copying/linking, Elm-style
+                            errors (DepsError -> driver); `bundle_app`: staging of the minified production bundle of the
+                            compiled modules + runtime (`elc build`)
+src/bundler.rs              the ONLY file that uses the `rolldown` crate (pinned `=1.2.12`): tokio runtime, `bundle_npm`
+                            (CssPlugin: load + generate_bundle) and `bundle_app` (AppPlugin: resolve_id; `external` fn),
+                            errors rendered to text for deps.rs
 src/driver.rs               build pipeline + incremental caches (parse cache, per-file signature snapshots, check cache)
 src/server.rs               dev server: HTTP + SSE + notify watcher, module content versioning, hot-swap metadata,
                             serves /_elc/npm/ from the deps dir, reloads when the deps hash changes
@@ -83,11 +87,11 @@ examples/                   counter, todo, interop, colorpicker (npm react-color
    `prop.onChange*` overloads).
 5. npm step (dev + build, only when a module imports a package or uses `$R`): `Driver::npm_requirements` unions each
    file's `NpmUses` (+ react/react-dom stubs for `$R`) -> `deps::ensure` -> `.elc/deps/<hash>-<mode>/` (reused while
-   imports, package.json, lockfiles, rolldown version and mode are unchanged). Errors point at the string literal
+   imports, package.json, lockfiles, `bundler::VERSION` and mode are unchanged). Errors point at the string literal
    naming the package/export (`Driver::locate_literal`).
 6. `elc build` (src/main.rs): after the npm step, `deps::bundle_app` stages the compiled modules + runtime files in
    `.elc/build-src/` and runs Rolldown again (`minify: true`; `/_elc/npm/*`, URLs and bare specifiers external; `/m/`,
-   `/_elc/` and root-absolute local JS resolved by an inline plugin) -> one `dist/m/<Entry>.js`, so the page's
+   `/_elc/` and root-absolute local JS resolved by `AppPlugin`) -> one `dist/m/<Entry>.js`, so the page's
    `<script src="/m/<Entry>.js">` is unchanged. `--no-minify` writes the modules + runtime files unbundled instead.
 7. Dev server: SSE `/_elc/events` + `/_elc/status` JSON (`ok` with `entryUrl`/`hot`/`reload`, or `error` with diagnostics);
    modules are served with content-hash-versioned imports (`/m/X.js?v=…`); client dynamic-imports the new entry and
@@ -156,7 +160,11 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
 - Performance (release): 97k lines / 200 files cold ≈ 45 ms; body edit ≈ 2.5 ms; public-signature change ≈ 7.5 ms; no-op ≈ 1.4 ms.
 - `elc build`: one minified, tree-shaken bundle of the user modules + runtime (Rolldown; ~51-56 kB for the examples
   instead of ~85 kB in 8+ files), verified in the browser for all four examples and with bun, npm and pnpm.
-- Tests: 4 cargo integration tests (29 error fixtures; the build test needs the examples' node_modules) + deps unit tests, 38 runtime tests, 15 differential cases all
+- Rolldown linked in as a crate (was: the project's npm `rolldown` run through node/bun): output verified byte-identical
+  to the npm CLI of the same version (all examples, dev + prod, CSS order, error text); npm bundling ~30 ms instead of
+  ~80 ms. Cost: release binary 2.3 MB -> 15.5 MB, ~300 crates in Cargo.lock, clean release build 6 s -> ~41 s.
+- Tests: 5 cargo integration tests (29 error fixtures; the examples build test needs the examples' node_modules; the
+  builds run with an empty PATH) + deps/bundler unit tests, 38 runtime tests, 15 differential cases all
   green; examples verified with elc (dev + build, in the browser), `dotnet build` and real Fable.
 
 ## Known limitations
@@ -175,7 +183,7 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
 - Structural `%A`/`show` output is best-effort; `string` on records/unions is not F#-exact; float formatting follows JS.
 - `elc build` output is one minified module (user modules + runtime) + the npm bundle + copied static files: no source
   maps, no content-hashed file names, CSS is not minified, and bare imports inside local `.js` files are left to the
-  page's import map. Minifying needs Rolldown + node/bun even without npm imports (`--no-minify` does not).
+  page's import map.
 - Only macOS was used for development/testing (notify/fsevents); Linux/Windows untested.
 - Type checking of union/record *members*, `inline`, `[<StringEnum>]` and `[<Erase>]` unions is not implemented
   (`StringEnum` attribute is parsed but has no special typing/codegen).
@@ -183,8 +191,8 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
 ## Next steps (suggested order)
 
 0. **React/npm follow-ups:** `ReactLegacy.createElement` + `React.Fragment` models; compile relative `.jsx/.tsx` components
-   through Rolldown; asset imports from packages (Rolldown asset plugin); a node/react-dom smoke test in CI; consider
-   embedding the `rolldown` crate once its Rust API is supported (today: no semver, no docs).
+   through Rolldown; asset imports from packages (Rolldown asset plugin); a node/react-dom smoke test in CI; keep the
+   stubs and the `elc build` staging in memory (load hooks) instead of writing `.elc/deps-src` / `.elc/build-src`.
 1. **Elmish completeness:** `Program.withSubscription` + `Sub` (timers, window events), `Cmd.ofEffect`, `Program.withConsoleTrace` no-op,
    `Elmish.Navigation`/routing (`Feliz.Router` model + runtime) for multi-page apps.
 2. **Elmish Land / project conventions** (long-term goal stated by the user: compile Elmish Land projects): file-based
@@ -217,12 +225,20 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
   unification; ambiguity is an error (as in F#, e.g. `prop.onChange (fun x -> ...)` needs an annotation).
 - dotnet `fsi` formats floats with the current culture: run with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` (the scripts do).
 - Generated/derived artifacts live in `scripts/oracle/` (html_dump.txt, feliz_generated.*); `bin/obj/` are git-ignored.
-- `.elc/` (per project) is the npm bundle cache (`deps/<hash>-dev|prod`, `deps-src/` stubs + generated
-  rolldown.config.mjs) plus the staging of `elc build`'s app bundle (`build-src/`, `build-out/`); it is safe to delete. Rolldown 1.x: entry paths must be absolute/`./`, it no longer bundles CSS
-  (our inline plugin turns `.css` into empty modules and reports them in evaluation order), `transform.define` sets
-  `process.env.NODE_ENV`, `onLog` escalates UNRESOLVED_IMPORT to an error.
-- Rolldown is run as `node <rolldown pkg>/<bin from its package.json>`, never `node_modules/.bin/rolldown`: under pnpm
-  (and on Windows) that is a shell shim, which node cannot run. Verified with bun, npm and pnpm.
+- `.elc/` (per project) is the npm bundle cache (`deps/<hash>-dev|prod`, `deps-src/` entry stubs) plus the staging of
+  `elc build`'s app bundle (`build-src/`, `build-out/`); it is safe to delete. Rolldown 1.x: entry paths must be
+  absolute/`./`, it no longer bundles CSS (a `Css` module type is a hard error: `CssPlugin` loads `.css` as empty JS
+  modules and reports them in evaluation order), `define` sets `process.env.NODE_ENV`, an unresolved import is only a
+  warning (`bundler::run` turns `EventKind::UnresolvedImport` into an error; other warnings are dropped).
+- The `rolldown` crate's Rust API has NO semver contract (upstream: breaking changes in any version, no docs, Rust-only
+  issues are closed). So: exact pins (`=1.2.12` for rolldown, rolldown_common, rolldown_error) + committed Cargo.lock,
+  all API use in src/bundler.rs, and `bundler::VERSION` (in the cache key; a unit test checks it against Cargo.toml).
+  To upgrade: bump the pins + `VERSION`, read the new source in `~/.cargo/registry/src/*/rolldown*-<ver>/` to fix
+  bundler.rs, then diff `elc build` output of the examples before/after. Options that the npm CLI nests
+  (`output.*`, `transform.define`) are flat fields of `BundlerOptions`; plugins need `register_hook_usage` (a hook that
+  is not listed is never called). Rolldown needs a tokio runtime (`bundler::runtime`, 2 workers) and uses the global
+  rayon pool: only `block_on` a build outside rayon jobs. Packages from bun, npm and pnpm layouts verified.
+- `mod bundler`, not `mod rolldown`: a module named like the crate makes `use rolldown::…` ambiguous in main.rs.
 - The signature hash of a binding includes its JsRef, so changing an `[<Import>]`/`[<ReactComponent>]` path recompiles
   the files that use it.
 - Memory notes for this project also exist in `/Users/klofberg/.claude/projects/-Users-klofberg-Projects-elc/memory/`.

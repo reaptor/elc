@@ -7,6 +7,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod assets;
 mod ast;
 mod bench;
+mod bundler;
 mod check;
 mod codegen;
 mod deps;
@@ -191,7 +192,7 @@ fn copy_dir(src: &std::path::Path, dest: &std::path::Path) {
         let name = e.file_name().to_string_lossy().to_string();
         if p.is_dir() {
             copy_dir(&p, &dest.join(&name));
-        } else if !matches!(name.as_str(), ".done" | "css.json" | "css-links.json") {
+        } else if !matches!(name.as_str(), ".done" | "css-links.json") {
             let _ = std::fs::copy(&p, dest.join(&name));
         }
     }
