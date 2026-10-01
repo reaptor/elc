@@ -48,7 +48,7 @@ cargo build --release
 ./target/release/elc new my-app && cd my-app
 bun install             # or: npm install  (react, react-dom)
 elc dev                 # http://localhost:3000 — errors appear in the browser overlay, saves hot-update
-elc build --out dist    # static files: one minified bundle (--no-minify: one file per module)
+elc build --out dist    # static files: one minified bundle, npm packages included (--no-minify: one file per module)
 elc check src/App.fs    # type-check only (needs no node_modules)
 ```
 
@@ -103,22 +103,26 @@ optional arguments that are not given are left out, multi-argument callbacks are
 erased (`Some x` → `x`, `None` → `undefined`), and a `children: ReactElement list` prop becomes the element's children.
 Other list-typed props are rejected (use an array). See `examples/colorpicker`.
 
-**How packages reach the browser.** Like Vite's dependency pre-bundling, elc collects the package imports of the
-compiled modules (plus React for the Feliz/Elmish runtime) and bundles them once with **Rolldown**, the bundler Vite
-uses, which is linked into elc as a Rust library, into `.elc/deps/<hash>/`, served as `/_elc/npm/<package>.js`. Each
-package gets an entry that exports exactly what is imported, and shared code (React) ends up in one chunk. The bundle
-is reused until the imports, `package.json` or the lockfile change; a new bundle reloads the page. Stylesheets that
-packages import (and `importSideEffects "pkg/styles.css"`) are copied next to it and linked into the page. `elc build`
-does the same with production React, minified. Missing packages and exports are reported like compile errors, at the
+**How packages reach the browser.** In `elc dev`, like Vite's dependency pre-bundling, elc collects the package
+imports of the compiled modules (plus React for the Feliz/Elmish runtime) and bundles them once with **Rolldown**, the
+bundler Vite uses, which is linked into elc as a Rust library, into `.elc/deps/<hash>/`, served as
+`/_elc/npm/<package>.js`. Each package gets an entry that exports exactly what is imported, and shared code (React)
+ends up in one chunk. The bundle is reused until the imports, `package.json` or the lockfile change; a new bundle
+reloads the page. Stylesheets that packages import (and `importSideEffects "pkg/styles.css"`) are copied to
+`/_elc/npm/_css/` and linked into the page. Missing packages and exports are reported like compile errors, at the
 string in your F# source that names them.
 
-**Production build.** `elc build` runs Rolldown once more over the compiled modules and elc's runtime:
-`dist/<Entry>.js` (the page's `<script type="module" src="/App.js">`) is a single minified, tree-shaken module (local
-`.js` files that you `[<Import>]` are bundled in), next to the npm bundle in `dist/_elc/npm/` and your static files.
-`elc build --no-minify` writes one readable module per F# file (`dist/<Module>.js`) plus the runtime instead. Compiled
-modules live at the root of the site, next to your own files, so a project file named like a module (`App.js` beside
-`App.fs`'s output) is reported as an error. Packages installed with bun, npm, pnpm or yarn work (`node_modules`
-layouts; not Yarn PnP).
+**Production build.** `elc build` runs Rolldown once over everything: the compiled modules, elc's runtime and the npm
+packages (production React). `dist/<Entry>.js` (the page's `<script type="module" src="/App.js">`) is a single
+minified, tree-shaken module that imports nothing: one request, next to your static files (and the packages'
+stylesheets in `dist/_elc/npm/_css/`). Local `.js` files that you `[<Import>]` are bundled in; a bare import
+(`import … from "pkg"`) inside such a file is left as it is, for the page's import map, as in `elc dev`. Tree-shaking
+removes what you do not use from ES-module packages; React itself is CommonJS and comes in whole (the counter example
+is 271 kB, 80 kB gzipped, of which React is about 220 kB). `elc build --no-minify` writes one readable module per F#
+file (`dist/<Module>.js`) plus the runtime and the pre-bundled packages (`dist/_elc/npm/`) instead. Compiled modules
+live at the root of the site, next to your own files, so a project file named like a module (`App.js` beside `App.fs`'s
+output) is reported as an error. Packages installed with bun, npm, pnpm or yarn work (`node_modules` layouts; not
+Yarn PnP).
 
 ## Errors
 
@@ -145,7 +149,7 @@ src/codegen.rs              typed AST → ES modules (tail calls → loops, asyn
 src/driver.rs               incremental build: cached parses, signature snapshots, dependency-hash check cache
 src/server.rs               dev server: HTTP + SSE, file watcher, versioned modules, hot swap, error overlay
 models/*.fs                 F# models (jsNative bodies) of FSharp.Core / Feliz / Elmish / Fable.Core, parsed by elc itself
-src/deps.rs                 npm packages: entry stubs + Rolldown pre-bundling, cache, stylesheets, diagnostics
+src/deps.rs                 npm packages: entry stubs, pre-bundling + cache (dev), the single production bundle, stylesheets
 src/bundler.rs              Rolldown as a Rust library (pinned to one exact version): the two builds and their plugins
 runtime/*.js                core (lists, equality, sprintf…), Feliz DSL on React, Elmish loop, dev client
 docs/REPR.md                JS value representation contract

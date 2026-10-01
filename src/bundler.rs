@@ -3,8 +3,9 @@
 //! changes may be introduced freely in any version"), so Cargo.toml pins the crates to one exact version; to upgrade,
 //! bump those pins and `VERSION` together and fix what no longer compiles here.
 //!
-//! Two builds, which `deps.rs` prepares the inputs for: `bundle_npm` (the npm packages, one entry stub per specifier) and
-//! `bundle_app` (`elc build`: the compiled modules and the elc runtime as one minified module).
+//! Two builds, which `deps.rs` prepares the inputs for: `bundle_npm` (the npm packages, one entry stub per specifier:
+//! the dev server and `elc build --no-minify`) and `bundle_app` (`elc build`: the compiled modules, the elc runtime and
+//! the npm packages they import as one minified, tree-shaken module).
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::future::Future;
@@ -58,7 +59,8 @@ fn is_css(id: &str) -> bool {
 /// Rolldown does not bundle CSS: keep stylesheets as empty modules and report them in evaluation order.
 #[derive(Debug)]
 struct CssPlugin {
-    /// Input name of the stub that imports the stylesheets the F# code names; it is evaluated after the packages.
+    /// Name of the stub that imports the stylesheets the F# code names. As an input of its own (`bundle_npm`) it is
+    /// taken last: those stylesheets come after the packages' own. (`bundle_app`'s entry imports it last instead.)
     css_entry: String,
     found: Arc<Mutex<Vec<String>>>,
 }
@@ -130,7 +132,8 @@ pub fn bundle_npm(root: &Path, inputs: &[(String, String)], out: &Path, prod: bo
     Ok(std::mem::take(&mut *found.lock().unwrap()))
 }
 
-/// Compiled modules import by URL: /<Module>.js, /_elc/<runtime>.js, and project files by their root-absolute path.
+/// Compiled modules import by URL: /<Module>.js, /_elc/<runtime>.js, /_elc/npm/<specifier>.js (the staged entry stubs),
+/// and project files by their root-absolute path.
 #[derive(Debug)]
 struct AppPlugin {
     root: String,
@@ -171,26 +174,40 @@ fn has_url_scheme(id: &str) -> bool {
     scheme.len() >= 2 && scheme[0].is_ascii_alphabetic() && scheme[1..].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
 }
 
-/// The pre-bundled npm stubs, URLs and bare specifiers (left to the page's import map) stay as they are written.
-fn is_external(id: &str, is_resolved: bool) -> bool {
-    !is_resolved && (id.starts_with("/_elc/npm/") || has_url_scheme(id) || !(id.starts_with('.') || id.starts_with('/')))
+/// One of the project's own files (a local JS module), as opposed to what elc stages under `.elc/` and to packages.
+fn is_project_file(id: &str, root: &str) -> bool {
+    id.strip_prefix(root).is_some_and(|rest| rest.starts_with('/') && !rest.starts_with("/.elc/") && !rest.contains("/node_modules/"))
 }
 
-fn external(id: &str, _importer: Option<&str>, is_resolved: bool) -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'static>> {
-    let external = is_external(id, is_resolved);
-    Box::pin(async move { Ok(external) })
+/// URLs stay as they are written. A bare specifier is a package: it is bundled from node_modules when the npm entry
+/// stubs, the runtime or another package import it, and left to the page's import map (as in the dev server, which
+/// serves those files as they are) when one of the project's own JS files does.
+fn is_external(id: &str, importer: Option<&str>, is_resolved: bool, root: &str) -> bool {
+    if is_resolved {
+        return false;
+    }
+    let bare = !(id.starts_with('.') || id.starts_with('/'));
+    has_url_scheme(id) || (bare && importer.is_some_and(|i| is_project_file(i, root)))
 }
 
-/// Bundle and minify `<stage>/<entry>.js` and what it imports into `<out>/<entry>.js` (code that is split off goes to
-/// `<out>/_elc/chunks/`). `modules` are the stems of the compiled modules staged as `<stage>/<stem>.js`; `root`, `stage`
-/// and `out` are absolute paths written with `/`.
-pub fn bundle_app(root: &str, stage: &str, modules: &[&str], entry: &str, out: &str) -> Result<(), Vec<String>> {
+/// Bundle and minify `<stage>/<entry>.js` and what it imports, npm packages included, into `<out>/<entry>.js` (code
+/// that a package splits off with `import()` goes to `<out>/_elc/chunks/`). `modules` are the stems of the compiled
+/// modules staged as `<stage>/<stem>.js`; `root`, `stage` and `out` are absolute paths written with `/`. Returns the
+/// stylesheets that are imported, in evaluation order (absolute paths).
+pub fn bundle_app(root: &str, stage: &str, modules: &[&str], entry: &str, out: &str, css_entry: &str) -> Result<Vec<String>, Vec<String>> {
+    let found = Arc::new(Mutex::new(Vec::new()));
+    let project = root.to_string();
+    let external = move |id: &str, importer: Option<&str>, is_resolved: bool| -> Pin<Box<dyn Future<Output = anyhow::Result<bool>> + Send + 'static>> {
+        let external = is_external(id, importer, is_resolved, &project);
+        Box::pin(async move { Ok(external) })
+    };
     let options = BundlerOptions {
         input: Some(vec![InputItem { name: Some(entry.to_string()), import: format!("{}/{}.js", stage, entry) }]),
         cwd: Some(root.into()),
         platform: Some(Platform::Browser),
         format: Some(OutputFormat::Esm),
         external: Some(IsExternal::Fn(Some(Arc::new(external)))),
+        define: Some(std::iter::once(("process.env.NODE_ENV".to_string(), "\"production\"".to_string())).collect()),
         dir: Some(out.to_string()),
         entry_filenames: Some("[name].js".to_string().into()),
         chunk_filenames: Some("_elc/chunks/[name]-[hash].js".to_string().into()),
@@ -198,7 +215,12 @@ pub fn bundle_app(root: &str, stage: &str, modules: &[&str], entry: &str, out: &
         ..Default::default()
     };
     let modules = modules.iter().map(|stem| format!("/{}.js", stem)).collect();
-    run(Path::new(root), options, vec![Plugin::new_shared(AppPlugin { root: root.to_string(), stage: stage.to_string(), modules })])
+    let plugins = vec![
+        Plugin::new_shared(AppPlugin { root: root.to_string(), stage: stage.to_string(), modules }),
+        Plugin::new_shared(CssPlugin { css_entry: css_entry.to_string(), found: found.clone() }),
+    ];
+    run(Path::new(root), options, plugins)?;
+    Ok(std::mem::take(&mut *found.lock().unwrap()))
 }
 
 #[cfg(test)]
@@ -212,13 +234,24 @@ mod tests {
 
     #[test]
     fn externals() {
-        for id in ["/_elc/npm/react.js", "https://esm.sh/x", "data:text/javascript,1", "node:fs", "lodash", "@scope/pkg/sub"] {
-            assert!(is_external(id, false), "{} stays an import", id);
+        let own = Some("/p/greet.js");
+        for importer in [own, Some("/p/.elc/build-src/App.js"), Some("/p/node_modules/a/index.js"), None] {
+            for id in ["https://esm.sh/x", "data:text/javascript,1", "node:fs"] {
+                assert!(is_external(id, importer, false, "/p"), "{} stays an import", id);
+            }
+            for id in ["/App.js", "/_elc/runtime.js", "/_elc/npm/react.js", "/greet.js", "./feliz.js", "../x.js"] {
+                assert!(!is_external(id, importer, false, "/p"), "{} is bundled", id);
+            }
         }
-        for id in ["/App.js", "/_elc/runtime.js", "/greet.js", "./feliz.js", "../x.js"] {
-            assert!(!is_external(id, false), "{} is bundled", id);
+        // packages: bundled for the npm entry stubs, the runtime and other packages (also outside the project: a
+        // hoisted or linked package), left to the import map in the project's own JS files
+        for id in ["lodash", "@scope/pkg/sub"] {
+            assert!(is_external(id, own, false, "/p") && is_external(id, Some("/p/src/js/x.js"), false, "/p"), "{} in a project file stays an import", id);
+            for importer in ["/p/.elc/build-src/_elc/npm/lodash.js", "/p/.elc/build-src/_elc/react.js", "/p/node_modules/a/index.js", "/node_modules/a/index.js", "/px/a.js"] {
+                assert!(!is_external(id, Some(importer), false, "/p"), "{} imported by {} is bundled", id, importer);
+            }
         }
-        assert!(!is_external("lodash", true), "only specifiers as written are checked");
+        assert!(!is_external("lodash", own, true, "/p"), "only specifiers as written are checked");
     }
 
     #[test]

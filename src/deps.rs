@@ -1,15 +1,18 @@
-//! npm dependencies: the packages that compiled modules import (and React, for the Feliz/Elmish runtime) are pre-bundled
-//! into browser-ready ES modules with Rolldown, the bundler Vite uses, which is linked into elc (`bundler.rs`). Like
-//! Vite's dependency pre-bundling, one Rolldown run bundles a generated entry stub per package specifier, so shared code
-//! (React) ends up in one shared chunk. The result is cached in `.elc/deps/<hash>/` until the imports, package.json, the
-//! lockfile, Rolldown's version or the mode change.
+//! npm dependencies: the packages that compiled modules import (and React, for the Feliz/Elmish runtime) are bundled
+//! with Rolldown, the bundler Vite uses, which is linked into elc (`bundler.rs`).
 //!
-//! Compiled modules import `/_elc/npm/<specifier>.js`; each stub re-exports exactly the selectors that are used (`default`,
-//! names, and `$all` for a namespace import). Rolldown does not bundle CSS: a plugin records the stylesheets that
-//! packages import (and `importSideEffects "pkg/x.css"`), and elc copies them next to the bundle and links them in order.
+//! Compiled modules import `/_elc/npm/<specifier>.js`: a generated entry stub per package specifier, which re-exports
+//! exactly the selectors that are used (`default`, names, and `$all` for a namespace import). Rolldown does not bundle
+//! CSS: a plugin records the stylesheets that packages import (and `importSideEffects "pkg/x.css"`), and elc copies them
+//! to `/_elc/npm/_css/` and links them in order.
 //!
-//! `elc build` runs Rolldown a second time (`bundle_app`): the compiled modules and the elc runtime become one minified
-//! module that imports those stubs.
+//! The dev server (and `elc build --no-minify`) pre-bundles (`ensure`), like Vite's dependency pre-bundling: one Rolldown
+//! run over the stubs gives a browser-ready ES module per specifier, with shared code (React) in one shared chunk. The
+//! result is cached in `.elc/deps/<hash>/` until the imports, package.json, the lockfile, Rolldown's version or the mode
+//! change.
+//!
+//! `elc build` does not pre-bundle (`bundle_app`): the stubs are staged with the compiled modules and the elc runtime,
+//! and one Rolldown run turns all of it, packages included, into one minified, tree-shaken module.
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
@@ -122,19 +125,16 @@ fn install_hint(pkgs: &str) -> String {
     format!("Run `bun add {}` (or `npm install {}`) in the project directory.", pkgs, pkgs)
 }
 
-/// Make sure `.elc/deps/<hash>/` holds the bundle for `reqs`, running Rolldown if needed.
-pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, Vec<DepsError>> {
-    let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let nms = node_modules_dirs(root);
+/// Every package that `reqs` names must be installed in one of `nms`.
+fn check_installed(root: &Path, nms: &[PathBuf], reqs: &Requirements) -> Result<(), Vec<DepsError>> {
     if nms.is_empty() && root.join("package.json").is_file() {
         return Err(vec![DepsError::new("NPM PACKAGES NOT INSTALLED", "This project's npm packages (React, ...) are not installed yet: there is no node_modules directory.")
             .hint("Run `bun install` (or `npm install`) in the project directory.")]);
     }
     let mut errs = Vec::new();
-    // 1. every imported package must be installed
     let mut pkgs: BTreeSet<&str> = reqs.js.keys().map(|s| package_name(s)).collect();
     pkgs.extend(reqs.css.iter().map(|s| package_name(s)));
-    let react_missing = ["react", "react-dom"].iter().filter(|p| pkgs.contains(**p) && find_package(&nms, p).is_none()).count();
+    let react_missing = ["react", "react-dom"].iter().filter(|p| pkgs.contains(**p) && find_package(nms, p).is_none()).count();
     if react_missing > 0 {
         errs.push(
             DepsError::new("REACT NOT INSTALLED", "The Feliz/Elmish runtime renders with React, but `react` and `react-dom` are not installed in node_modules.")
@@ -142,7 +142,7 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
         );
     }
     for p in &pkgs {
-        if matches!(*p, "react" | "react-dom") || find_package(&nms, p).is_some() {
+        if matches!(*p, "react" | "react-dom") || find_package(nms, p).is_some() {
             continue;
         }
         errs.push(
@@ -151,9 +151,75 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
                 .hint(install_hint(p)),
         );
     }
-    if !errs.is_empty() {
-        return Err(errs);
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
+}
+
+/// Write the entry stubs into `dir`: `<specifier>.js` re-exports the selectors that are used from the package, and
+/// `$css.js` imports the stylesheets the F# code names. Returns `(name, path)` of each stub, sorted.
+fn write_stubs(dir: &Path, reqs: &Requirements) -> std::io::Result<Vec<(String, String)>> {
+    let mut stubs: Vec<(String, String)> = Vec::new();
+    let mut write = |name: &str, code: String| -> std::io::Result<()> {
+        let p = dir.join(format!("{}.js", name));
+        std::fs::create_dir_all(p.parent().unwrap())?;
+        std::fs::write(&p, code)?;
+        stubs.push((name.to_string(), p.to_string_lossy().to_string()));
+        Ok(())
+    };
+    for (spec, sels) in &reqs.js {
+        let s = js_str(spec);
+        let mut code = String::new();
+        let names: Vec<&str> = sels.iter().map(|x| x.as_str()).filter(|x| is_js_ident(x) && *x != "default").collect();
+        if !names.is_empty() {
+            code.push_str(&format!("export {{ {} }} from {};\n", names.join(", "), s));
+        }
+        for sel in sels.iter().filter(|x| !x.is_empty() && *x != "*" && *x != "default" && !is_js_ident(x)) {
+            code.push_str(&format!("export {{ {} }} from {};\n", js_str(sel), s));
+        }
+        if sels.contains("default") {
+            code.push_str(&format!("export {{ default }} from {};\n", s));
+        }
+        if sels.contains("*") {
+            code.push_str(&format!("import * as $all from {};\nexport {{ $all }};\n", s));
+        }
+        if sels.contains("") && code.is_empty() {
+            code.push_str(&format!("import {};\n", s));
+        }
+        write(spec, code)?;
     }
+    if !reqs.css.is_empty() {
+        let code: String = reqs.css.iter().map(|c| format!("import {};\n", js_str(c))).collect();
+        write(CSS_ENTRY, code)?;
+    }
+    stubs.sort();
+    Ok(stubs)
+}
+
+/// Copy the stylesheets that a bundle imports (absolute paths, in evaluation order) into `<dest>/_css/`, where `dest`
+/// is what is served as /_elc/npm/. Returns their URLs, to link in that order.
+fn publish_css(nms: &[PathBuf], css_files: &[String], dest: &Path) -> Result<Vec<String>, Vec<DepsError>> {
+    let mut links = Vec::new();
+    let mut copied = BTreeSet::new();
+    for f in css_files {
+        let file = PathBuf::from(f);
+        match rel_to_node_modules(nms, &file) {
+            Some(rel) => {
+                copy_css(&file, &dest.join("_css").join(&rel), &mut copied);
+                links.push(format!("/_elc/npm/_css/{}", rel.to_string_lossy().replace('\\', "/")));
+            }
+            None => {
+                return Err(vec![DepsError::new("UNSUPPORTED STYLESHEET", format!("The stylesheet {} is outside node_modules, so elc cannot serve it.", file.display()))]);
+            }
+        }
+    }
+    Ok(links)
+}
+
+/// Make sure `.elc/deps/<hash>/` holds the bundle for `reqs`, running Rolldown if needed.
+pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, Vec<DepsError>> {
+    let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let nms = node_modules_dirs(root);
+    // 1. every imported package must be installed
+    check_installed(root, &nms, reqs)?;
 
     // 2. cache key
     let mut h = DefaultHasher::new();
@@ -184,44 +250,11 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
     // 3. entry stubs
     let src = root.join(".elc").join("deps-src").join(&tag);
     let _ = std::fs::remove_dir_all(&src);
-    let mut input: Vec<(String, String)> = Vec::new();
-    let mut write = |name: &str, code: String| -> std::io::Result<()> {
-        let p = src.join(format!("{}.js", name));
-        std::fs::create_dir_all(p.parent().unwrap())?;
-        std::fs::write(&p, code)?;
-        input.push((name.to_string(), p.to_string_lossy().to_string()));
-        Ok(())
-    };
     let io = |e: std::io::Error| vec![DepsError::new("CANNOT WRITE", format!("I could not write to {}: {}", src.display(), e))];
-    for (spec, sels) in &reqs.js {
-        let s = js_str(spec);
-        let mut code = String::new();
-        let names: Vec<&str> = sels.iter().map(|x| x.as_str()).filter(|x| is_js_ident(x) && *x != "default").collect();
-        if !names.is_empty() {
-            code.push_str(&format!("export {{ {} }} from {};\n", names.join(", "), s));
-        }
-        for sel in sels.iter().filter(|x| !x.is_empty() && *x != "*" && *x != "default" && !is_js_ident(x)) {
-            code.push_str(&format!("export {{ {} }} from {};\n", js_str(sel), s));
-        }
-        if sels.contains("default") {
-            code.push_str(&format!("export {{ default }} from {};\n", s));
-        }
-        if sels.contains("*") {
-            code.push_str(&format!("import * as $all from {};\nexport {{ $all }};\n", s));
-        }
-        if sels.contains("") && code.is_empty() {
-            code.push_str(&format!("import {};\n", s));
-        }
-        write(spec, code).map_err(io)?;
-    }
-    if !reqs.css.is_empty() {
-        let code: String = reqs.css.iter().map(|c| format!("import {};\n", js_str(c))).collect();
-        write(CSS_ENTRY, code).map_err(io)?;
-    }
+    let input = write_stubs(&src, reqs).map_err(io)?;
     let tmp = deps_root.join(format!("{}.tmp{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(io)?;
-    input.sort();
 
     // 4. run Rolldown
     let css_files = match bundler::bundle_npm(root, &input, &tmp, mode == Mode::Prod, CSS_ENTRY) {
@@ -232,20 +265,7 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
         }
     };
     // 5. stylesheets
-    let mut links = Vec::new();
-    let mut copied = BTreeSet::new();
-    for f in &css_files {
-        let file = PathBuf::from(f);
-        match rel_to_node_modules(&nms, &file) {
-            Some(rel) => {
-                copy_css(&file, &tmp.join("_css").join(&rel), &mut copied);
-                links.push(format!("/_elc/npm/_css/{}", rel.to_string_lossy().replace('\\', "/")));
-            }
-            None => {
-                return Err(vec![DepsError::new("UNSUPPORTED STYLESHEET", format!("The stylesheet {} is outside node_modules, so elc cannot serve it.", file.display()))]);
-            }
-        }
-    }
+    let links = publish_css(&nms, &css_files, &tmp)?;
     let _ = std::fs::write(tmp.join("css-links.json"), serde_json::to_string(&links).unwrap_or_default());
     let _ = std::fs::write(tmp.join(".done"), "");
     // 6. publish atomically; drop older bundles of the same mode
@@ -379,17 +399,24 @@ fn bundle_errors(failures: &[String], reqs: &Requirements, title: &'static str, 
 
 /// The minified production bundle of the compiled modules (`elc build`).
 pub struct AppBundle {
-    /// Holds `<entry>.js` (and `_elc/chunks/`), to be copied into the output directory.
+    /// Holds `<entry>.js` (and `_elc/chunks/`, `_elc/npm/_css/`), to be copied into the output directory.
     pub dir: PathBuf,
     /// Size of `<entry>.js`.
     pub bytes: u64,
+    /// Stylesheet URLs to link, in order.
+    pub css: Vec<String>,
 }
 
-/// Bundle the compiled modules (`(stem, js)`) and the elc runtime into one minified `<entry>.js` with Rolldown.
-/// The pre-bundled npm stubs (`/_elc/npm/*`, see `ensure`) stay external; local JS modules that `[<Import>]`s name
-/// are bundled in.
-pub fn bundle_app(root: &Path, modules: &[(&str, &str)], entry: &str) -> Result<AppBundle, Vec<DepsError>> {
+/// Bundle the compiled modules (`(stem, js)`), the elc runtime and the npm packages they import (`reqs`) into one
+/// minified, tree-shaken `<entry>.js` with Rolldown. The modules import `/_elc/npm/<specifier>.js` as in the dev
+/// server; here those are the entry stubs themselves, staged next to the runtime, so the packages are bundled from
+/// node_modules in the same run (no pre-bundle, see `ensure`). Local JS modules that `[<Import>]`s name are bundled in.
+pub fn bundle_app(root: &Path, modules: &[(&str, &str)], entry: &str, reqs: &Requirements) -> Result<AppBundle, Vec<DepsError>> {
     let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let nms = node_modules_dirs(root);
+    if !reqs.is_empty() {
+        check_installed(root, &nms, reqs)?;
+    }
     let src = root.join(".elc").join("build-src");
     let out = root.join(".elc").join("build-out");
     let io = |e: std::io::Error| vec![DepsError::new("CANNOT WRITE", format!("I could not write to {}: {}", src.display(), e))];
@@ -397,21 +424,25 @@ pub fn bundle_app(root: &Path, modules: &[(&str, &str)], entry: &str) -> Result<
     let _ = std::fs::remove_dir_all(&out);
     std::fs::create_dir_all(src.join("_elc")).map_err(io)?;
     for (stem, js) in modules {
-        std::fs::write(src.join(format!("{}.js", stem)), js).map_err(io)?;
+        // the stylesheets the F# code names are imported last: they come after the packages' own
+        let css = if *stem == entry && !reqs.css.is_empty() { format!("\nimport \"/_elc/npm/{}.js\";\n", CSS_ENTRY) } else { String::new() };
+        std::fs::write(src.join(format!("{}.js", stem)), format!("{}{}", js, css)).map_err(io)?;
     }
     // client.js is the dev overlay
     for (name, text) in crate::assets::RUNTIME_FILES.iter().filter(|(n, _)| *n != "client.js") {
         std::fs::write(src.join("_elc").join(name), text).map_err(io)?;
     }
+    write_stubs(&src.join("_elc").join("npm"), reqs).map_err(io)?;
     let url_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
     let stems: Vec<&str> = modules.iter().map(|(stem, _)| *stem).collect();
-    bundler::bundle_app(&url_path(root), &url_path(&src), &stems, entry, &url_path(&out))
-        .map_err(|failures| bundle_errors(&failures, &Requirements::default(), "BUNDLING FAILED", "the compiled modules"))?;
+    let css_files = bundler::bundle_app(&url_path(root), &url_path(&src), &stems, entry, &url_path(&out), CSS_ENTRY)
+        .map_err(|failures| bundle_errors(&failures, reqs, "BUNDLING FAILED", "the app"))?;
+    let css = publish_css(&nms, &css_files, &out.join("_elc").join("npm"))?;
     let bytes = match std::fs::metadata(out.join(format!("{}.js", entry))) {
         Ok(m) => m.len(),
         Err(e) => return Err(vec![DepsError::new("BUNDLING FAILED", format!("Rolldown did not write {}.js: {}", entry, e))]),
     };
-    Ok(AppBundle { dir: out, bytes })
+    Ok(AppBundle { dir: out, bytes, css })
 }
 
 #[cfg(test)]

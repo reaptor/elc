@@ -7,6 +7,7 @@ pre-bundled with Rolldown, which is linked into the elc binary as a Rust crate (
 
 Approved design plan: `/Users/klofberg/.claude/plans/create-a-f-lite-lazy-bumblebee.md` (all its milestones are implemented).
 Rolldown-as-a-crate plan (no node/bun, no npm `rolldown`): `/Users/klofberg/.claude/plans/use-rollup-as-a-concurrent-cake.md` (implemented).
+Single-bundle build plan (npm packages inside `dist/<Entry>.js`): `/Users/klofberg/.claude/plans/can-we-bundle-and-parsed-kahan.md` (implemented).
 React + npm plan (own vdom -> React, Rolldown pre-bundling, imported components): `/Users/klofberg/.claude/plans/can-we-add-support-snappy-spring.md` (implemented).
 User-facing docs: `README.md`. JS value representation contract: `docs/REPR.md`.
 
@@ -44,12 +45,13 @@ src/check/
   exhaust.rs                Maranget exhaustiveness/redundancy
 src/codegen.rs              typed AST -> ES module text (Dest::{Return,Var,Stmt,Comp}, self tail calls -> loops, async/await);
                             package imports -> /_elc/npm/<spec>.js stubs, imported component calls, records NpmUses
-src/deps.rs                 npm pre-bundling: entry stubs, cache .elc/deps/<hash>-dev|prod, CSS copying/linking, Elm-style
-                            errors (DepsError -> driver); `bundle_app`: staging of the minified production bundle of the
-                            compiled modules + runtime (`elc build`)
+src/deps.rs                 npm packages: entry stubs (`write_stubs`), `ensure` = pre-bundling for dev / `--no-minify` (cache
+                            .elc/deps/<hash>-dev|prod), CSS copying/linking (`publish_css`), Elm-style errors (DepsError ->
+                            driver); `bundle_app`: staging of `elc build`'s single minified bundle of the compiled modules
+                            + runtime + npm packages
 src/bundler.rs              the ONLY file that uses the `rolldown` crate (pinned `=1.2.12`): tokio runtime, `bundle_npm`
-                            (CssPlugin: load + generate_bundle) and `bundle_app` (AppPlugin: resolve_id; `external` fn),
-                            errors rendered to text for deps.rs
+                            (CssPlugin: load + generate_bundle) and `bundle_app` (AppPlugin: resolve_id; CssPlugin;
+                            `is_external`), errors rendered to text for deps.rs
 src/driver.rs               build pipeline + incremental caches (parse cache, per-file signature snapshots, check cache)
 src/server.rs               dev server: HTTP + SSE + notify watcher, module content versioning, hot-swap metadata,
                             serves /_elc/npm/ from the deps dir, reloads when the deps hash changes
@@ -85,15 +87,21 @@ examples/                   counter, todo, interop, colorpicker (npm react-color
    `FSharpCore.fs` is auto-opened (`Globals.auto_open`); JS symbol of `module X = let f` is `$.X.f`, of a static member
    `Html.div` is `$R.Html.div` (Feliz/Elmish model paths start with `$R`); `[<CompiledName("x")>]` overrides (used for
    `prop.onChange*` overloads).
-5. npm step (dev + build, only when a module imports a package or uses `$R`): `Driver::npm_requirements` unions each
-   file's `NpmUses` (+ react/react-dom stubs for `$R`) -> `deps::ensure` -> `.elc/deps/<hash>-<mode>/` (reused while
-   imports, package.json, lockfiles, `bundler::VERSION` and mode are unchanged). Errors point at the string literal
-   naming the package/export (`Driver::locate_literal`).
-6. `elc build` (src/main.rs): after the npm step, `deps::bundle_app` stages the compiled modules + runtime files in
-   `.elc/build-src/` and runs Rolldown again (`minify: true`; `/_elc/npm/*`, URLs and bare specifiers external; the
-   modules' `/<Module>.js`, `/_elc/` and root-absolute local JS resolved by `AppPlugin`) -> one `dist/<Entry>.js` (split
-   code would go to `dist/_elc/chunks/`), so the page's `<script src="/<Entry>.js">` is the same in dev and build.
-   `--no-minify` writes the modules (`dist/<Module>.js`) + runtime files unbundled instead.
+5. npm step (only when a module imports a package or uses `$R`): `Driver::npm_requirements` unions each file's
+   `NpmUses` (+ react/react-dom stubs for `$R`) into `deps::Requirements`. Dev server and `elc build --no-minify`:
+   `deps::ensure` pre-bundles into `.elc/deps/<hash>-<mode>/` (reused while imports, package.json, lockfiles,
+   `bundler::VERSION` and mode are unchanged). Errors point at the string literal naming the package/export
+   (`Driver::locate_literal`).
+6. `elc build` (src/main.rs) does NOT pre-bundle: `deps::bundle_app` stages the compiled modules, the runtime files and
+   the npm entry stubs (`_elc/npm/<spec>.js`, same `write_stubs` as the pre-bundle) in `.elc/build-src/` and runs
+   Rolldown once (`minify: true`, `process.env.NODE_ENV = "production"`; `AppPlugin` resolves the modules'
+   `/<Module>.js`, `/_elc/…` (runtime + stubs) and root-absolute local JS; the stubs' bare specifiers resolve from
+   node_modules) -> one `dist/<Entry>.js` that imports nothing (a package's `import()` would be split off into
+   `dist/_elc/chunks/`), so the page's `<script src="/<Entry>.js">` is the same in dev and build. External: URLs, and
+   bare specifiers imported by the project's own `.js` files (`bundler::is_external` looks at the importer). Stylesheets:
+   `CssPlugin` + `publish_css` -> `dist/_elc/npm/_css/` + `<link>`s; the staged entry module gets
+   `import "/_elc/npm/$css.js"` appended for `importSideEffects "pkg/x.css"`. `--no-minify` writes the modules
+   (`dist/<Module>.js`) + runtime files + the pre-bundled packages (`dist/_elc/npm/`) unbundled instead.
 7. Dev server: SSE `/_elc/events` + `/_elc/status` JSON (`ok` with `entryUrl`/`hot`/`reload`, or `error` with diagnostics);
    modules are served from the root with content-hash-versioned imports (`/X.js?v=…`); client dynamic-imports the new entry and
    `Program.run` swaps update/view keeping the model (`hot:"swap"`) or restarts (`"restart"`, when type declarations
@@ -151,7 +159,7 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
   overloaded static members with named/optional args, FS0072-style indeterminate lookups, FS0495-style named-arg rule),
   codegen (tail-call loops, async/await CEs, comprehensions, pattern compilation incl. or-patterns with bindings).
 - Dev server with live overlay, hot update preserving Elmish model, static file reload, per-module versioning.
-- React rendering (own vdom removed) + npm packages via Rolldown pre-bundling (dev + prod, cached, CSS linking);
+- React rendering (own vdom removed) + npm packages via Rolldown (pre-bundled + cached in dev, CSS linking);
   Feliz 3 `[<ReactComponent("X","pkg")>]` bindings verified against real Fable output (same createElement calls);
   `import`/`importDefault`/`importAll`/`importSideEffects`, `createObj` work (they used to compile to missing runtime).
 - Language/library subset: modules/namespaces, records, unions, generics, pipes/composition, `sprintf/printfn/$""`,
@@ -159,12 +167,16 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
   Feliz (all `Html`/`prop`/`style`/`length` generated), Elmish `Program.mkProgram/mkSimple/run`, `Cmd.*` incl. `OfFunc/OfAsync/OfPromise`,
   Fable.Core `Emit/Import/ImportDefault/ImportAll/Global/Erase`, `jsNative`, `!!`.
 - Performance (release): 97k lines / 200 files cold ≈ 45 ms; body edit ≈ 2.5 ms; public-signature change ≈ 7.5 ms; no-op ≈ 1.4 ms.
-- `elc build`: one minified, tree-shaken bundle of the user modules + runtime (Rolldown; ~51-56 kB for the examples
-  instead of ~85 kB in 8+ files), verified in the browser for all four examples and with bun, npm and pnpm.
+- `elc build`: one minified, tree-shaken module of the user modules + runtime + npm packages, a single request
+  (Rolldown, ~40 ms; 271-285 kB / 80-85 kB gzip for the examples: ~51-56 kB of elc output + React, which is CommonJS
+  and therefore not tree-shaken; before, the same bytes were 4-5 files), verified in the browser for all four examples.
+  Byte-identical output for node_modules from bun, npm and a hand-made pnpm-style layout (`.pnpm/` + symlinks; real
+  pnpm was not installed for this check).
 - Rolldown linked in as a crate (was: the project's npm `rolldown` run through node/bun): output verified byte-identical
   to the npm CLI of the same version (all examples, dev + prod, CSS order, error text); npm bundling ~30 ms instead of
   ~80 ms. Cost: release binary 2.3 MB -> 15.5 MB, ~300 crates in Cargo.lock, clean release build 6 s -> ~41 s.
-- Tests: 5 cargo integration tests (29 error fixtures; the examples build test needs the examples' node_modules; the
+- Tests: 6 cargo integration tests (29 error fixtures; the examples build test needs the examples' node_modules,
+  `build_inlines_npm_packages` uses a made-up package (tree-shaking, stylesheets, errors) and needs none; the
   builds run with an empty PATH) + deps/bundler unit tests, 38 runtime tests, 15 differential cases all
   green; examples verified with elc (dev + build, in the browser), `dotnet build` and real Fable.
 
@@ -182,9 +194,10 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
   creates no closures); mutually recursive functions can still overflow the stack.
 - `Html.fragment`/`React.Fragment` are not modelled (runtime-only `Html.fragment` exists); SVG is rendered by React.
 - Structural `%A`/`show` output is best-effort; `string` on records/unions is not F#-exact; float formatting follows JS.
-- `elc build` output is one minified module (user modules + runtime) + the npm bundle + copied static files: no source
-  maps, no content-hashed file names, CSS is not minified, and bare imports inside local `.js` files are left to the
-  page's import map.
+- `elc build` output is one minified module (user modules + runtime + npm packages) + copied static files: no source
+  maps, no content-hashed file names, CSS is not minified or bundled, the npm packages are re-bundled on every build
+  (no cache), and bare imports inside local `.js` files are left to the page's import map (not bundled; there is no
+  `/_elc/npm/` in the minified `dist` to map them to).
 - Only macOS was used for development/testing (notify/fsevents); Linux/Windows untested.
 - Type checking of union/record *members*, `inline`, `[<StringEnum>]` and `[<Erase>]` unions is not implemented
   (`StringEnum` attribute is parsed but has no special typing/codegen).
@@ -227,7 +240,10 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
 - dotnet `fsi` formats floats with the current culture: run with `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1` (the scripts do).
 - Generated/derived artifacts live in `scripts/oracle/` (html_dump.txt, feliz_generated.*); `bin/obj/` are git-ignored.
 - `.elc/` (per project) is the npm bundle cache (`deps/<hash>-dev|prod`, `deps-src/` entry stubs) plus the staging of
-  `elc build`'s app bundle (`build-src/`, `build-out/`); it is safe to delete. Rolldown 1.x: entry paths must be
+  `elc build`'s app bundle (`build-src/` incl. its own copy of the stubs in `_elc/npm/`, `build-out/`); it is safe to
+  delete. The stubs must stay inside the project (`.elc/`): Rolldown finds the packages by walking up from the importer
+  to `<root>/node_modules`, and `is_external` tells elc's staged files from the project's own by the `/.elc/` prefix.
+  Rolldown 1.x: entry paths must be
   absolute/`./`, it no longer bundles CSS (a `Css` module type is a hard error: `CssPlugin` loads `.css` as empty JS
   modules and reports them in evaluation order), `define` sets `process.env.NODE_ENV`, an unresolved import is only a
   warning (`bundler::run` turns `EventKind::UnresolvedImport` into an error; other warnings are dropped).
@@ -243,7 +259,7 @@ variants, `dangerouslySetInnerHTML`, `valueOrDefault`, …) live in `propBase` i
 - The signature hash of a binding includes its JsRef, so changing an `[<Import>]`/`[<ReactComponent>]` path recompiles
   the files that use it.
 - Compiled modules have no URL prefix (the user asked for `/App.js` instead of `/m/App.js`): `/<Module>.js` in the dev
-  server, `dist/<Module>.js` in the build, `/_elc/` stays elc's namespace (runtime, npm bundle, `chunks/`). They share
+  server, `dist/<Module>.js` in the build, `/_elc/` stays elc's namespace (runtime, npm bundle / `npm/_css/`, `chunks/`). They share
   the root with the project's static files, so `Driver::output_collisions` reports `FILE NAME COLLISION` for a root or
   `public/` `.js` file named like a module (ignoring case: macOS/Windows), in `elc dev` and `elc build`. The dev server
   versions imports by rewriting the exact line ` from "/<Module>.js";`.

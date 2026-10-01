@@ -38,8 +38,10 @@ Programs without a UI never load React. Model paths of the Feliz/Elmish model fi
 (string literals only) become hoisted `import { x as $iN } from "…"` lines. A relative path (`./x.js`) is resolved
 against the source file's directory and served from the project root. A package specifier (`react-colorful`,
 `@scope/pkg/sub`) imports the entry stub `/_elc/npm/<specifier>.js` produced by src/deps.rs: it exports exactly the
-names the program imports, `default`, and `$all` (namespace) for `ImportAll`. `importSideEffects "pkg/x.css"` is
-linked as a stylesheet by the dev server / `elc build`; `importSideEffects "./x.css"` calls `$.importCss(url)`.
+names the program imports, `default`, and `$all` (namespace) for `ImportAll`. The dev server (and `elc build
+--no-minify`) serves each stub pre-bundled with its package; `elc build` bundles the stubs and the packages into the
+entry module, so no `/_elc/npm/*.js` import is left. `importSideEffects "pkg/x.css"` is linked as a stylesheet
+(`/_elc/npm/_css/…`) by the dev server / `elc build`; `importSideEffects "./x.css"` calls `$.importCss(url)`.
 
 ## Imported React components
 `[<ReactComponent("Name", "pkg")>]` / `[<ReactComponent(import = "Name", from = "pkg")>]` on a `[<Erase>]` static

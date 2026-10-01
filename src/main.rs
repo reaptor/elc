@@ -104,9 +104,10 @@ fn main() {
                 eprintln!("{} error(s); nothing written", clashes.len());
                 std::process::exit(1);
             }
-            // npm packages (and React, for Feliz/Elmish) are pre-bundled with Rolldown
+            // npm packages (and React, for Feliz/Elmish): bundled into the app's module below; the unbundled build
+            // pre-bundles them with Rolldown instead, as the dev server does
             let reqs = driver::Driver::npm_requirements(&res);
-            let deps = if reqs.is_empty() {
+            let deps = if reqs.is_empty() || minify {
                 None
             } else {
                 match deps::ensure(&proj.root, &reqs, deps::Mode::Prod) {
@@ -120,10 +121,10 @@ fn main() {
                 }
             };
             let entry = d.files.last().map(|f| f.stem.clone()).unwrap_or_default();
-            // the compiled modules and the elc runtime become one minified module, bundled with Rolldown too
+            // the compiled modules, the elc runtime and the npm packages become one minified module, bundled with Rolldown
             let app = if minify && !d.files.is_empty() {
                 let modules: Vec<(&str, &str)> = d.files.iter().zip(res.outputs.iter()).map(|(f, o)| (f.stem.as_str(), o.js.as_deref().unwrap())).collect();
-                match deps::bundle_app(&proj.root, &modules, &entry) {
+                match deps::bundle_app(&proj.root, &modules, &entry, &reqs) {
                     Ok(a) => Some(a),
                     Err(errs) => {
                         let ds = d.deps_diagnostics(&errs);
@@ -140,6 +141,8 @@ fn main() {
                 let _ = std::fs::remove_file(out.join(format!("{}.js", f.stem)));
             }
             let _ = std::fs::remove_dir_all(out.join("_elc").join("chunks"));
+            let npm_out = out.join("_elc").join("npm");
+            let _ = std::fs::remove_dir_all(&npm_out);
             for (name, _) in assets::RUNTIME_FILES {
                 let _ = std::fs::remove_file(out.join("_elc").join(name));
             }
@@ -157,14 +160,13 @@ fn main() {
                 }
             }
             copy_static(&proj.root, &proj.root, &out);
-            let npm_out = out.join("_elc").join("npm");
-            let _ = std::fs::remove_dir_all(&npm_out);
             if let Some(dep) = &deps {
                 copy_dir(&dep.dir, &npm_out);
             }
             let user_index = proj.root.join("index.html");
             let html = std::fs::read_to_string(&user_index).unwrap_or_else(|_| assets::default_index_html(&entry, false));
-            let html = assets::inject_css_links(&html, deps.as_ref().map_or(&[][..], |dp| &dp.css[..]));
+            let css = app.as_ref().map(|a| &a.css).or(deps.as_ref().map(|dp| &dp.css));
+            let html = assets::inject_css_links(&html, css.map_or(&[][..], |c| &c[..]));
             std::fs::write(out.join("index.html"), html).unwrap();
             match &app {
                 Some(a) => eprintln!("wrote {} module(s) as {}.js ({:.1} kB, minified) to {}", d.files.len(), entry, a.bytes as f64 / 1000.0, out.display()),

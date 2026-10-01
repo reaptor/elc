@@ -78,9 +78,14 @@ fn examples_compile() {
     }
 }
 
-/// `elc build` bundles the modules and the runtime into one minified module; `--no-minify` writes them one by one.
-/// Needs the examples' npm packages (`bun install`), so an example is skipped without them. The bundler is linked into
-/// elc: no JavaScript runtime is on the PATH of these builds.
+/// Minified output keeps the packages' license comments on lines of their own; the code itself has no line breaks.
+fn is_minified(js: &str) -> bool {
+    js.len() / js.lines().count().max(1) > 1000 || js.lines().count() <= 2
+}
+
+/// `elc build` bundles the modules, the runtime and the npm packages into one minified module; `--no-minify` writes
+/// them one by one, next to the pre-bundled packages. Needs the examples' npm packages (`bun install`), so an example
+/// is skipped without them. The bundler is linked into elc: no JavaScript runtime is on the PATH of these builds.
 #[test]
 fn build_minifies_examples() {
     let tmp = std::env::temp_dir().join(format!("elc-build-test-{}", std::process::id()));
@@ -107,6 +112,7 @@ fn build_minifies_examples() {
         assert!(plain.contains("\"/_elc/runtime.js\""), "{}: the unbundled module imports the runtime", ex);
         assert!(out.join("_elc/core.js").is_file(), "{}: the unbundled build ships the runtime", ex);
         assert!(!out.join("m").exists(), "{}: there is no m/ directory", ex);
+        assert!(out.join("_elc/npm/react.js").is_file(), "{}: the unbundled build ships the pre-bundled npm packages", ex);
         if ex == "todo" {
             assert!(plain.contains("from \"/Types.js\";"), "todo: modules import each other from the root");
             assert_eq!(scripts(&out), vec!["App.js", "Types.js"], "todo: one file per module");
@@ -120,13 +126,83 @@ fn build_minifies_examples() {
         assert!(!out.join("m").exists() && !out.join("_elc/chunks").exists(), "{}: nothing is split off", ex);
         assert!(!out.join("_elc/core.js").exists(), "{}: the runtime is bundled, not copied", ex);
         assert!(!min.contains("/_elc/runtime.js") && !min.contains("/_elc/react.js"), "{}: the runtime is inlined", ex);
-        assert!(min.contains("\"/_elc/npm/react.js\""), "{}: npm packages stay in their own pre-bundled modules", ex);
-        assert!(out.join("_elc/npm/react.js").is_file(), "{}: the npm bundle is copied", ex);
-        assert!(min.lines().count() <= 2, "{}: the bundle is minified", ex);
+        assert!(!min.contains("/_elc/npm/") && min.contains("react.fragment"), "{}: the npm packages (React) are inlined", ex);
+        assert!(!out.join("_elc/npm").exists(), "{}: no pre-bundled npm packages are shipped (nor left behind)", ex);
+        assert!(!min.contains("import ") && !min.contains("import{") && !min.contains("from\""), "{}: the bundle imports nothing", ex);
+        assert!(is_minified(&min), "{}: the bundle is minified", ex);
         if ex == "interop" {
             assert!(min.contains("Hello from JavaScript"), "interop: the local greet.js is bundled in");
         }
     }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// `elc build` bundles an npm package into the app's module and tree-shakes it; its stylesheets are copied and linked.
+/// The package is a made-up one, so this needs no installed node_modules.
+#[test]
+fn build_inlines_npm_packages() {
+    let tmp = std::env::temp_dir().join(format!("elc-npm-build-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg = tmp.join("node_modules/fakepkg");
+    std::fs::create_dir_all(tmp.join("src")).unwrap();
+    std::fs::create_dir_all(pkg.join("lib")).unwrap();
+    std::fs::write(tmp.join("P.fsproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"src/App.fs\" /></ItemGroup></Project>").unwrap();
+    std::fs::write(tmp.join("package.json"), "{ \"dependencies\": { \"fakepkg\": \"1.0.0\" } }").unwrap();
+    std::fs::write(pkg.join("package.json"), "{ \"name\": \"fakepkg\", \"version\": \"1.0.0\", \"type\": \"module\", \"main\": \"index.js\", \"sideEffects\": [\"*.css\"] }").unwrap();
+    std::fs::write(pkg.join("index.js"), "import \"./lib/own.css\";\nexport { used } from \"./lib/used.js\";\nexport { unused } from \"./lib/unused.js\";\n").unwrap();
+    std::fs::write(pkg.join("lib/used.js"), "export function used(name) { return \"MARK-USED \" + name; }\n").unwrap();
+    std::fs::write(pkg.join("lib/unused.js"), "export function unused(name) { return \"MARK-UNUSED \" + name; }\n").unwrap();
+    std::fs::write(pkg.join("lib/own.css"), ".own { color: red; }\n").unwrap();
+    std::fs::write(pkg.join("style.css"), "@import \"./lib/own.css\";\n.named { color: blue; }\n").unwrap();
+    // a local JS module: its bare import is not elc's to bundle (the page's import map resolves it, as in `elc dev`)
+    std::fs::write(tmp.join("local.js"), "import { x } from \"somewhere-else\";\nexport const y = x;\n").unwrap();
+    let app = |name: &str, local: bool| {
+        let local = if local { "[<Import(\"y\", \"../local.js\")>]\nlet y : string = jsNative\n\nprintfn \"%s\" y\n" } else { "" };
+        let src = format!("module App\n\nopen Fable.Core\nopen Fable.Core.JsInterop\n\n[<Import(\"{}\", \"fakepkg\")>]\nlet used (name: string) : string = jsNative\n\nimportSideEffects \"fakepkg/style.css\"\n\nprintfn \"%s\" (used \"elc\")\n{}", name, local);
+        std::fs::write(tmp.join("src/App.fs"), src).unwrap();
+    };
+    let build = |extra: &[&str]| {
+        let res = elc().arg("build").arg(&tmp).arg("--out").arg(tmp.join("dist")).args(extra).env("PATH", "").output().unwrap();
+        (res.status.success(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr))))
+    };
+    let links = |html: &str| html.lines().filter(|l| l.contains("rel=\"stylesheet\"")).map(|l| l.trim().to_string()).collect::<Vec<_>>();
+    let css_links = vec!["<link rel=\"stylesheet\" href=\"/_elc/npm/_css/fakepkg/lib/own.css\" />", "<link rel=\"stylesheet\" href=\"/_elc/npm/_css/fakepkg/style.css\" />"];
+
+    // unbundled: the pre-bundled package is a module of its own
+    app("used", false);
+    let (ok, output) = build(&["--no-minify"]);
+    assert!(ok, "the unbundled build failed:\n{}", output);
+    assert!(std::fs::read_to_string(tmp.join("dist/App.js")).unwrap().contains("\"/_elc/npm/fakepkg.js\""), "the unbundled module imports the package's stub");
+    assert!(std::fs::read_to_string(tmp.join("dist/_elc/npm/fakepkg.js")).unwrap().contains("MARK-USED"), "the unbundled build ships the pre-bundled package");
+    assert_eq!(links(&std::fs::read_to_string(tmp.join("dist/index.html")).unwrap()), css_links, "the unbundled build links the stylesheets");
+
+    // bundled, into the same directory: one module, without the package's unused export
+    let (ok, output) = build(&[]);
+    assert!(ok, "the build failed:\n{}", output);
+    let min = std::fs::read_to_string(tmp.join("dist/App.js")).unwrap();
+    assert!(min.contains("MARK-USED") && !min.contains("/_elc/"), "the package is inlined:\n{}", min);
+    assert!(!min.contains("MARK-UNUSED"), "the unused export is tree-shaken:\n{}", min);
+    assert!(is_minified(&min) && !min.contains("import"), "one minified module that imports nothing:\n{}", min);
+    assert!(!tmp.join("dist/_elc/npm/fakepkg.js").exists() && !tmp.join("dist/_elc/chunks").exists(), "no npm modules are shipped (nor left behind)");
+    // the package's own stylesheet first, then the one the F# code names (and what it imports)
+    assert_eq!(links(&std::fs::read_to_string(tmp.join("dist/index.html")).unwrap()), css_links, "the stylesheets are linked in order");
+    assert!(tmp.join("dist/_elc/npm/_css/fakepkg/style.css").is_file() && tmp.join("dist/_elc/npm/_css/fakepkg/lib/own.css").is_file(), "the stylesheets are copied");
+
+    // a bare import in one of the project's own JS files stays an import
+    app("used", true);
+    let (ok, output) = build(&[]);
+    assert!(ok, "the build with a local module failed:\n{}", output);
+    let min = std::fs::read_to_string(tmp.join("dist/App.js")).unwrap();
+    assert!(min.contains("\"somewhere-else\"") && min.contains("MARK-USED"), "the local module's bare import is left to the import map:\n{}", min);
+
+    // errors point into the F# source
+    app("nope", false);
+    let (ok, output) = build(&[]);
+    assert!(!ok && output.contains("BUNDLING FAILED") && output.contains("src/App.fs:6") && output.contains("is not exported"), "expected a missing export error:\n{}", output);
+    app("used", false);
+    std::fs::remove_dir_all(&pkg).unwrap();
+    let (ok, output) = build(&[]);
+    assert!(!ok && output.contains("PACKAGE NOT INSTALLED") && output.contains("fakepkg"), "expected a missing package error:\n{}", output);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
