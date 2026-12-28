@@ -195,8 +195,9 @@ impl<'g> Checker<'g> {
             };
             return Some(Found::Value(res, v.scheme.clone(), 1));
         }
-        // 2. union cases (unqualified)
-        if is_upper(first) {
+        // 2. union cases (unqualified). In a dotted path a module or type of that name comes first, as in F#:
+        // a case named like a module must not capture `Shape.area` (see the fallback after the type lookup)
+        if is_upper(first) && parts.len() == 1 {
             if let Some((tfull, idx)) = self.scope.find_case(self.g, first) {
                 self.note_type_dep(&tfull);
                 let (ty, nf) = self.case_scheme(&tfull, idx);
@@ -291,6 +292,14 @@ impl<'g> Checker<'g> {
         if let Some(tfull) = self.scope.find_type(self.g, first) {
             if let Some(r) = self.type_member_path(&tfull, &parts, 1, span) {
                 return r;
+            }
+        }
+        // 6. a union case followed by a member access (`Leaf.IsEmpty`-style paths are rare, but valid)
+        if is_upper(first) {
+            if let Some((tfull, idx)) = self.scope.find_case(self.g, first) {
+                self.note_type_dep(&tfull);
+                let (ty, nf) = self.case_scheme(&tfull, idx);
+                return Some(Found::Value(Res::Case { ty: tfull, idx, nfields: nf }, Scheme::mono(ty), 1));
             }
         }
         if let Some(d) = module_err {

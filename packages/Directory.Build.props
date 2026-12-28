@@ -1,0 +1,19 @@
+<Project>
+    <!-- What every Elc.* package shares. Being the nearest Directory.Build.props, it also keeps the repository's
+         own (the F# CLI's warnings-as-errors and package metadata) from applying here. -->
+    <PropertyGroup>
+        <TargetFramework>netstandard2.0</TargetFramework>
+        <Version>0.1.0</Version>
+        <Authors>Kristofer Löfberg</Authors>
+        <PackageLicenseExpression>MIT</PackageLicenseExpression>
+        <RepositoryUrl>https://github.com/reaptor/elmish-land</RepositoryUrl>
+        <PackageProjectUrl>https://elmish.land</PackageProjectUrl>
+        <PackageTags>fsharp;elc;elmish-land;fable</PackageTags>
+        <!-- No assembly: the package is its `elc` folder plus a dependency on the real package. -->
+        <IncludeBuildOutput>false</IncludeBuildOutput>
+        <NoWarn>$(NoWarn);NU5128</NoWarn>
+    </PropertyGroup>
+    <ItemGroup>
+        <None Include="elc/**" Pack="true" PackagePath="elc/" />
+    </ItemGroup>
+</Project>

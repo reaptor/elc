@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!-- A C# project only because it has nothing to compile: an F# project without files does not build. -->
+    <PropertyGroup>
+        <PackageId>Elc.Feliz</PackageId>
+        <Description>Feliz for elc: the elc folder holds the model and runtime elc compiles against; dotnet and Fable get the real Feliz through this package.</Description>
+    </PropertyGroup>
+    <ItemGroup>
+        <PackageReference Include="Feliz" Version="3.3.3" />
+    </ItemGroup>
+</Project>

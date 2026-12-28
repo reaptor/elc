@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerate the `Html` type of models/Feliz.fs from a reflection dump of the real Feliz.Html
+"""Regenerate the `Html` type of Elc.Feliz/elc/Feliz.fs from a reflection dump of the real Feliz.Html
 (scripts/oracle/html_dump.txt, produced by `dotnet fsi scripts/oracle/dump.fsx Feliz.Html`)."""
 import re, collections, pathlib
 root = pathlib.Path(__file__).resolve().parent.parent
@@ -34,7 +34,7 @@ for name, ps in sorted(ov.items()):
             out.append("    [<LowPriority>]")
             out.append(f"    static member {name} (children: ReactElement list) : ReactElement = jsNative")
 block = "\n".join(out) + "\n"
-feliz = root / "models/Feliz.fs"
+feliz = root / "Elc.Feliz/elc/Feliz.fs"
 s = feliz.read_text()
 start = s.index("[<Erase>]\ntype Html =")
 end = s.index("[<Erase>]\ntype prop =")

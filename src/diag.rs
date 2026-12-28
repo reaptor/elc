@@ -125,7 +125,63 @@ pub fn render_terminal(d: &Diagnostic, src: Option<&SourceFile>, use_color: bool
     out
 }
 
-pub fn to_json(d: &Diagnostic, src: Option<&SourceFile>) -> Value {
+/// A diagnostic resolved against its source: what tools (the browser overlay, an editor, a CLI) show.
+#[derive(Clone, Debug)]
+pub struct DiagView {
+    /// Path as shown to the user (relative to the project root); empty for project-level problems.
+    pub file: String,
+    /// 1-based; 0 when there is no source position.
+    pub line: usize,
+    pub col: usize,
+    pub end_line: usize,
+    pub end_col: usize,
+    pub code: String,
+    pub severity: Severity,
+    /// Upper-case heading, e.g. `TYPE MISMATCH`.
+    pub title: String,
+    pub message: String,
+    /// The whole Elm-style report without colors.
+    pub rendered: String,
+    /// `rendered` without its heading line.
+    pub body: String,
+}
+
+impl DiagView {
+    /// A problem that is not at a source position (the project file, a tool running before the build).
+    pub fn project(code: &str, title: &str, file: &str, message: &str) -> DiagView {
+        DiagView {
+            file: file.to_string(),
+            line: 0,
+            col: 0,
+            end_line: 0,
+            end_col: 0,
+            code: code.to_string(),
+            severity: Severity::Error,
+            title: title.to_uppercase(),
+            message: message.to_string(),
+            rendered: message.to_string(),
+            body: message.to_string(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "file": self.file,
+            "line": self.line,
+            "col": self.col,
+            "endLine": self.end_line,
+            "endCol": self.end_col,
+            "code": self.code,
+            "severity": if self.severity == Severity::Error { "error" } else { "warning" },
+            "title": self.title,
+            "message": self.message,
+            "rendered": self.rendered,
+            "body": self.body,
+        })
+    }
+}
+
+pub fn view(d: &Diagnostic, src: Option<&SourceFile>) -> DiagView {
     let (line, col, end_line, end_col, file) = match src {
         Some(s) => {
             let (l, c) = s.index.line_col(s.text, d.span.lo);
@@ -136,17 +192,9 @@ pub fn to_json(d: &Diagnostic, src: Option<&SourceFile>) -> Value {
     };
     let rendered = render_terminal(d, src, false);
     let body = rendered.splitn(3, '\n').nth(2).unwrap_or("").trim_end().to_string();
-    json!({
-        "file": file,
-        "line": line,
-        "col": col,
-        "endLine": end_line,
-        "endCol": end_col,
-        "code": d.code,
-        "severity": if d.severity == Severity::Error { "error" } else { "warning" },
-        "title": d.title.to_uppercase(),
-        "message": d.message,
-        "rendered": rendered,
-        "body": body,
-    })
+    DiagView { file, line, col, end_line, end_col, code: d.code.to_string(), severity: d.severity, title: d.title.to_uppercase(), message: d.message.clone(), rendered, body }
+}
+
+pub fn to_json(d: &Diagnostic, src: Option<&SourceFile>) -> Value {
+    view(d, src).to_json()
 }

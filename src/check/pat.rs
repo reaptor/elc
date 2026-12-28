@@ -66,7 +66,7 @@ impl<'g> Checker<'g> {
             }
         }
         // Module.Case or Module.Type.Case
-        if let Some(m) = self.scope.find_module_path(self.g, prefix) {
+        for m in self.scope.find_module_paths(self.g, prefix) {
             self.touch_module(&m);
             if let Some(c) = self.g.modules.get(&m).and_then(|mi| mi.cases.get(*last)) {
                 return Some(c.clone());
@@ -74,7 +74,7 @@ impl<'g> Checker<'g> {
         }
         if prefix.len() >= 2 {
             let (t, mp) = prefix.split_last().unwrap();
-            if let Some(m) = self.scope.find_module_path(self.g, mp) {
+            for m in self.scope.find_module_paths(self.g, mp) {
                 if let Some(tfull) = self.g.modules.get(&m).and_then(|mi| mi.types.get(*t)).cloned() {
                     if let Some(td) = self.g.types.get(&tfull) {
                         if let TypeKindDef::Union(cases) = &td.kind {
@@ -120,7 +120,7 @@ impl<'g> Checker<'g> {
                 }
             }
         }
-        if let Some(m) = self.scope.find_module_path(self.g, prefix) {
+        for m in self.scope.find_module_paths(self.g, prefix) {
             self.touch_module(&m);
             if let Some(t) = self.g.modules.get(&m).and_then(|mi| mi.labels.get(*last)) {
                 return Some(t.clone());

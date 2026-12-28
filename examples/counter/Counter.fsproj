@@ -8,8 +8,8 @@
     <Compile Include="src/App.fs" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Feliz" Version="3.3.3" />
-    <PackageReference Include="Fable.Elmish" Version="4.2.0" />
-    <PackageReference Include="Fable.Elmish.React" Version="5.0.0" />
+    <PackageReference Include="Elc.Feliz" Version="0.1.0" />
+    <PackageReference Include="Elc.Elmish" Version="0.1.0" />
+    <PackageReference Include="Elc.Elmish.React" Version="0.1.0" />
   </ItemGroup>
 </Project>

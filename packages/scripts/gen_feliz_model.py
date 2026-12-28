@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Regenerate models/Feliz.fs and models/Browser.fs from the real Feliz assembly (dev-time tool; needs dotnet + NuGet cache).
+"""Regenerate Elc.Feliz/elc/Feliz.fs (the Feliz model, with the Browser.Types it names in front) from the real Feliz
+   assembly (dev-time tool; needs dotnet + NuGet cache). From packages/:
    cd scripts/oracle && dotnet fsi dump.fsx Feliz.Html > html_dump.txt && dotnet fsi dump_feliz.fsx > feliz_generated.txt 2> feliz_generated.err
    then: python3 scripts/gen_feliz_model.py"""
 import re, pathlib, collections
@@ -61,12 +62,10 @@ type React =
     static member Imported () : ReactElement = jsNative
 
 """
-(root / "models/Feliz.fs").write_text(header + "\n".join(html) + "\n" + "\n".join(out_gen) + "\n")
-
-# ---- Browser types
+# ---- Browser types: in the same file, because a model file binds to the .js next to it and these have none
 err = (oracle / "feliz_generated.err").read_text()
 m = re.search(r"BROWSER: (.*)", err)
 names = sorted(set(m.group(1).split())) if m else []
 browser = "namespace Browser.Types\n\n" + "".join(f"type {n} = class end\n" for n in names)
-(root / "models/Browser.fs").write_text(browser)
+(root / "Elc.Feliz/elc/Feliz.fs").write_text(browser + "\n" + header + "\n".join(html) + "\n" + "\n".join(out_gen) + "\n")
 print("Feliz.fs lines:", len((header + "\n".join(html) + "\n" + "\n".join(out_gen)).split("\n")), "browser types:", len(names))

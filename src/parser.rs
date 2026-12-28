@@ -527,7 +527,9 @@ impl<'a> Parser<'a> {
         let vis = self.vis();
         let mut inline_constraints: Vec<(Name, String)> = Vec::new();
         let op_head = matches!(self.kind(), Tok::LParen) && matches!(self.peek_at(1), Tok::Op(_)) && matches!(self.peek_at(2), Tok::RParen);
-        let (head, params, ty_params) = if op_head || matches!(self.kind(), Tok::Ident(_)) {
+        // `let a, b = …`: a name directly followed by a comma starts a tuple pattern, not a function
+        let tuple_head = matches!(self.kind(), Tok::Ident(_)) && matches!(self.peek_at(1), Tok::Comma);
+        let (head, params, ty_params) = if op_head || (matches!(self.kind(), Tok::Ident(_)) && !tuple_head) {
             // function or value
             let is_fn_start = matches!(self.kind(), Tok::Ident(_));
             let _ = is_fn_start;
@@ -704,6 +706,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_body_inner(&mut self) -> PResult<TypeKind> {
+        // `type T = private | A`: the cases would be hidden from other files, which elc does not enforce
+        let sp = self.t().span();
+        if self.vis() != Vis::Public {
+            return Err(self.unsupported(sp, "A `private` or `internal` representation", "Remove the modifier: the cases or fields of a type are visible wherever the type is."));
+        }
         match self.kind().clone() {
             Tok::LBrace => {
                 self.advance();

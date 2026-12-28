@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!-- A C# project only because it has nothing to compile: an F# project without files does not build. -->
+    <PropertyGroup>
+        <PackageId>Elc.Elmish</PackageId>
+        <Description>Elmish for elc: the elc folder holds the model and runtime elc compiles against; dotnet and Fable get the real Fable.Elmish through this package.</Description>
+    </PropertyGroup>
+    <ItemGroup>
+        <PackageReference Include="Fable.Elmish" Version="5.0.2" />
+    </ItemGroup>
+</Project>

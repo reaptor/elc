@@ -1,10 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { installDom } from "./fakedom.mjs";
+import { installDom } from "../../tests/runtime/fakedom.mjs";
 import { installReact, textOf, findAll } from "./fakereact.mjs";
-import * as $ from "../../runtime/core.js";
-import { Html, prop } from "../../runtime/feliz.js";
-import { Cmd, Program, currentProgram } from "../../runtime/elmish.js";
+import * as $ from "elc:runtime";
+import { Html, prop } from "../Elc.Feliz/elc/Feliz.js";
+import { Cmd, Sub, Program as Core, currentProgram } from "../Elc.Elmish/elc/Elmish.js";
+import { Program as ReactProgram } from "../Elc.Elmish.React/elc/ElmishReact.js";
+
+// What most tests run: the loop of Elc.Elmish with the renderer of Elc.Elmish.React, mounted at #root unless the
+// test mounts it itself.
+const Program = { ...Core, ...ReactProgram, run: p => Core.run(p.createRoot ? p : ReactProgram.withReactSynchronous("root", p)) };
 
 const roots = installReact();
 const L = $.listOfArray;
@@ -217,4 +222,121 @@ test("hot swap keeps the model and re-renders into the same root", () => {
   currentProgram().dispatch(0);
   assert.equal(text(), "v2:12");
   assert.ok(!root.unmounted);
+});
+
+// ---------------------------------------------------------------- subscriptions (Elmish 4+)
+// A subscription is [id: string list, subscribe: dispatch => IDisposable]; `subscribe model` is diffed by id.
+const ids = (...parts) => L(parts);
+const recorder = () => {
+  const log = [];
+  const sub = (name, onStart) => dispatch => {
+    log.push("start " + name);
+    if (onStart) onStart(dispatch);
+    return { Dispose() { log.push("stop " + name); } };
+  };
+  return { log, sub };
+};
+
+test("Cmd.ofEffect runs the effect with dispatch", () => {
+  installDom();
+  Program.run(Program.mkProgram(
+    () => [0, Cmd.ofEffect(dispatch => dispatch(5))],
+    msg => n => [n + msg, Cmd.none],
+    n => d => Html.p(String(n))));
+  assert.equal(text(), "5");
+});
+
+test("subscriptions start after init, follow the model and stop with the program", () => {
+  installDom();
+  const r = recorder();
+  const subscribe = n => n < 2 ? L([[ids("a"), r.sub("a")]]) : L([[ids("b"), r.sub("b")]]);
+  Program.run(Program.withSubscription(subscribe, Program.mkSimple(() => 0, m => n => n + 1, n => d => Html.p(String(n)))));
+  assert.deepEqual(r.log, ["start a"]);
+  currentProgram().dispatch(0); // 1: same id, nothing restarts
+  assert.deepEqual(r.log, ["start a"]);
+  currentProgram().dispatch(0); // 2: a stops, b starts
+  assert.deepEqual(r.log, ["start a", "stop a", "start b"]);
+  currentProgram().stop();
+  assert.deepEqual(r.log, ["start a", "stop a", "start b", "stop b"]);
+});
+
+test("a subscription dispatches into the loop", () => {
+  installDom();
+  let fire;
+  const subscribe = () => L([[ids("ticks"), dispatch => { fire = () => dispatch(1); return { Dispose() {} }; }]]);
+  Program.run(Program.withSubscription(subscribe, Program.mkSimple(() => 0, m => n => n + m, n => d => Html.p(String(n)))));
+  fire(); fire();
+  assert.equal(text(), "2");
+});
+
+test("Sub.none, Sub.batch and Sub.map (ids get the prefix, messages are mapped)", () => {
+  installDom();
+  const r = recorder();
+  const child = L([[ids("timer"), r.sub("child", dispatch => dispatch("tick"))]]);
+  const subscribe = () => Sub.batch(L([Sub.none, Sub.map("page", m => "page:" + m, child), L([[ids("own"), r.sub("own")]])]));
+  const seen = [];
+  Program.run(Program.withSubscription(subscribe, Program.mkSimple(() => 0, m => n => { seen.push(m); return n + 1; }, n => d => Html.p(String(n)))));
+  assert.deepEqual(seen, ["page:tick"]);
+  assert.deepEqual(r.log, ["start child", "start own"]);
+  assert.deepEqual($.listToArray(Sub.map("page", m => m, child)).map(s => $.listToArray(s[0])), [["page", "timer"]]);
+});
+
+test("withSubscription twice keeps both; a duplicate id is started once", () => {
+  installDom();
+  const r = recorder();
+  const p0 = Program.mkSimple(() => 0, m => n => n, n => d => Html.p(String(n)));
+  const p1 = Program.withSubscription(() => L([[ids("x"), r.sub("first")]]), p0);
+  const p2 = Program.withSubscription(() => L([[ids("y"), r.sub("second")], [ids("x"), r.sub("duplicate")]]), p1);
+  const errs = [];
+  const orig = console.error;
+  console.error = (...a) => errs.push(a);
+  try { Program.run(p2); } finally { console.error = orig; }
+  assert.deepEqual(r.log, ["start first", "start second"]);
+});
+
+test("withErrorHandler receives (message, exception) instead of the console", () => {
+  installDom();
+  const seen = [];
+  const errs = [];
+  const orig = console.error;
+  console.error = (...a) => errs.push(a);
+  try {
+    const program = Program.mkProgram(
+      () => [0, Cmd.none],
+      msg => n => { if (msg === "bad") throw new Error("boom"); return [n + 1, Cmd.none]; },
+      n => d => Html.p(String(n)));
+    Program.run(Program.withErrorHandler(([text, ex]) => seen.push([text, ex.message]), program));
+    currentProgram().dispatch("bad");
+    currentProgram().dispatch("ok");
+  } finally { console.error = orig; }
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0][1], "boom");
+  assert.equal(errs.length, 0);
+  assert.equal(text(), "1");
+});
+
+test("hot swap restarts the subscriptions from the new module", () => {
+  installDom();
+  const r = recorder();
+  const prog = tag => Program.withSubscription(() => L([[ids("s"), r.sub(tag)]]), Program.mkSimple(() => 1, m => n => n + 1, n => d => Html.p(tag + ":" + n)));
+  Program.run(prog("v1"));
+  globalThis.__elc_hot = "swap";
+  Program.run(prog("v2"));
+  // same id, but the old closure belongs to the replaced module
+  assert.deepEqual(r.log, ["start v1", "stop v1", "start v2"]);
+  assert.equal(text(), "v2:1");
+});
+
+test("without a renderer the view is called and nothing is mounted, as in Elmish", () => {
+  installDom();
+  const before = roots.length;
+  const viewed = [];
+  Core.run(Core.mkSimple(() => 1, m => n => n + m, n => d => { viewed.push(n); return Html.p(String(n)); }));
+  currentProgram().dispatch(2);
+  assert.deepEqual(viewed, [1, 3]);
+  assert.equal(roots.length, before);
+});
+
+test("Elmish.HMR's Program.run is the loop's own: the dev server keeps the model across a hot swap", () => {
+  assert.strictEqual(ReactProgram.run, Core.run);
 });

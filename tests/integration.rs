@@ -1,8 +1,26 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The packages in this repository (`packages/<Id>/elc/`) stand in for restored ones.
 fn elc() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_elc"))
+    let mut c = Command::new(env!("CARGO_BIN_EXE_elc"));
+    c.env("ELC_PACKAGE_SOURCES", root().join("packages")).env("ELC_PACKAGES", root().join("target/no-package-cache"));
+    c
+}
+
+/// A single file cannot reference packages: a fixture that uses Feliz or Elmish is checked as a one-file project
+/// that references them.
+fn check_target(f: &Path) -> PathBuf {
+    let text = std::fs::read_to_string(f).unwrap();
+    if !["open Feliz", "open Elmish"].iter().any(|o| text.contains(o)) {
+        return f.to_path_buf();
+    }
+    let dir = std::env::temp_dir().join(format!("elc-fixture-{}-{}", f.file_stem().unwrap().to_string_lossy(), std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let refs: String = ["Elc.Feliz", "Elc.Elmish", "Elc.Elmish.React"].iter().map(|id| format!("<PackageReference Include=\"{}\" Version=\"0.1.0\" />", id)).collect();
+    let proj = dir.join("Fixture.fsproj");
+    std::fs::write(&proj, format!("<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"{}\" />{}</ItemGroup></Project>", f.display(), refs)).unwrap();
+    proj
 }
 
 fn strip_ansi(s: &str) -> String {
@@ -43,7 +61,7 @@ fn error_fixtures_report_expected_diagnostics() {
     for f in files_in("tests/err", "fs") {
         let text = std::fs::read_to_string(&f).unwrap();
         let expect = text.lines().next().and_then(|l| l.strip_prefix("// expect: ")).unwrap_or("").to_string();
-        let out = elc().arg("check").arg(&f).output().unwrap();
+        let out = elc().arg("check").arg(check_target(&f)).output().unwrap();
         let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
         if out.status.success() {
             failures.push(format!("{}: expected a failure but it compiled", f.display()));
@@ -62,7 +80,7 @@ fn error_fixtures_report_expected_diagnostics() {
 #[test]
 fn semantic_cases_compile() {
     for f in files_in("tests/cases", "fs") {
-        let out = elc().arg("check").arg(&f).output().unwrap();
+        let out = elc().arg("check").arg(check_target(&f)).output().unwrap();
         let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
         assert!(out.status.success(), "{} failed to compile:\n{}", f.display(), combined);
     }
@@ -70,7 +88,7 @@ fn semantic_cases_compile() {
 
 #[test]
 fn examples_compile() {
-    for ex in ["counter", "todo", "interop", "colorpicker"] {
+    for ex in ["counter", "todo", "interop", "colorpicker", "subscriptions"] {
         let dir = root().join("examples").join(ex);
         let out = elc().arg("check").arg(&dir).output().unwrap();
         let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
@@ -112,7 +130,10 @@ fn build_minifies_examples() {
         assert!(plain.contains("\"/_elc/runtime.js\""), "{}: the unbundled module imports the runtime", ex);
         assert!(out.join("_elc/core.js").is_file(), "{}: the unbundled build ships the runtime", ex);
         assert!(!out.join("m").exists(), "{}: there is no m/ directory", ex);
-        assert!(out.join("_elc/npm/react.js").is_file(), "{}: the unbundled build ships the pre-bundled npm packages", ex);
+        assert!(plain.contains("\"/_elc/npm/_pkg/Elc.Feliz/Feliz.js\""), "{}: the unbundled module imports the package's module", ex);
+        let feliz = std::fs::read_to_string(out.join("_elc/npm/_pkg/Elc.Feliz/Feliz.js")).expect("the unbundled build ships the packages' JavaScript, pre-bundled");
+        assert!(feliz.contains("\"/_elc/runtime.js\"") && !feliz.contains("elc:runtime"), "{}: a package's module imports the one runtime", ex);
+        assert!(!feliz.contains("from \"react\"") && out.join("_elc/npm/chunks").is_dir(), "{}: React is bundled, in a chunk the packages share", ex);
         if ex == "todo" {
             assert!(plain.contains("from \"/Types.js\";"), "todo: modules import each other from the root");
             assert_eq!(scripts(&out), vec!["App.js", "Types.js"], "todo: one file per module");
@@ -125,7 +146,7 @@ fn build_minifies_examples() {
         assert_eq!(scripts(&out), local, "{}: one bundled module (next to the project's own files)", ex);
         assert!(!out.join("m").exists() && !out.join("_elc/chunks").exists(), "{}: nothing is split off", ex);
         assert!(!out.join("_elc/core.js").exists(), "{}: the runtime is bundled, not copied", ex);
-        assert!(!min.contains("/_elc/runtime.js") && !min.contains("/_elc/react.js"), "{}: the runtime is inlined", ex);
+        assert!(!min.contains("/_elc/runtime.js") && !min.contains("elc:runtime"), "{}: the runtime is inlined", ex);
         assert!(!min.contains("/_elc/npm/") && min.contains("react.fragment"), "{}: the npm packages (React) are inlined", ex);
         assert!(!out.join("_elc/npm").exists(), "{}: no pre-bundled npm packages are shipped (nor left behind)", ex);
         assert!(!min.contains("import ") && !min.contains("import{") && !min.contains("from\""), "{}: the bundle imports nothing", ex);
@@ -235,5 +256,150 @@ fn build_minifies_without_node_modules() {
         let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
         assert!(!res.status.success() && combined.contains("FILE NAME COLLISION") && combined.contains("app.js"), "expected a collision error:\n{}", combined);
     }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A project spread over three `.fsproj` files (generated base <- user project <- generated entry), with several files
+/// named `Page.fs` / `Layout.fs`: referenced projects are compiled first, every file gets its own module, and the
+/// entry stays `/App.js`. The output runs in node when one is installed.
+#[test]
+fn project_references_and_shared_file_names() {
+    let dir = root().join("tests/projects/refs");
+    let entry = dir.join("gen/App/App.fsproj");
+    let out = elc().arg("check").arg(&entry).arg("--root").arg(&dir).output().unwrap();
+    let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)));
+    assert!(out.status.success(), "the project failed to compile:\n{}", combined);
+
+    let tmp = std::env::temp_dir().join(format!("elc-refs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let res = elc().arg("build").arg(&entry).arg("--root").arg(&dir).arg("--out").arg(&tmp).arg("--no-minify").env("PATH", "").output().unwrap();
+    let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
+    assert!(res.status.success(), "the build failed:\n{}", combined);
+    for module in ["App.js", "Shared.js", "gen/Base/Page.js", "src/Pages/Page.js", "src/Pages/Admin/Page.js", "src/Pages/Layout.js", "src/Pages/Admin/Layout.js"] {
+        assert!(tmp.join(module).is_file(), "{} was not written:\n{}", module, combined);
+    }
+    let app = std::fs::read_to_string(tmp.join("App.js")).unwrap();
+    assert!(app.contains("from \"/src/Pages/Page.js\";") && app.contains("from \"/src/Pages/Admin/Page.js\";"), "the entry imports the pages by path:\n{}", app);
+    assert!(!tmp.join("src/Removed.js").exists(), "a commented-out Compile item is not compiled");
+
+    let expected = std::fs::read_to_string(dir.join("expected.txt")).unwrap();
+    let scripts = root().join("scripts");
+    match Command::new("node").arg("--import").arg(scripts.join("register.mjs")).arg(scripts.join("run-entry.mjs")).arg("App").env("ELC_DIST", &tmp).output() {
+        Ok(run) => assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "stderr:\n{}", String::from_utf8_lossy(&run.stderr)),
+        Err(_) => eprintln!("skipped running the output: node is not installed"),
+    }
+
+    // bundled: the same program in one module
+    let res = elc().arg("build").arg(&entry).arg("--root").arg(&dir).arg("--out").arg(&tmp).env("PATH", "").output().unwrap();
+    let combined = strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr)));
+    assert!(res.status.success(), "the bundled build failed:\n{}", combined);
+    assert!(!tmp.join("src/Pages/Page.js").exists(), "the unbundled modules are not left behind");
+    if let Ok(run) = Command::new("node").arg(tmp.join("App.js")).output() {
+        assert_eq!(String::from_utf8_lossy(&run.stdout), expected, "stderr:\n{}", String::from_utf8_lossy(&run.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A NuGet package with an `elc/` folder: a model bound to the JavaScript module next to it, and an ordinary F# file
+/// that is compiled ahead of the project. Both reach the page through the bundle, in either kind of build.
+#[test]
+fn packages_supply_models_and_sources() {
+    let tmp = std::env::temp_dir().join(format!("elc-package-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg = tmp.join("feed/Greeter/elc");
+    let app = tmp.join("app");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(pkg.join("Greeter.fsproj"), "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"Greet.fs\" /><Compile Include=\"Helpers.fs\" /></ItemGroup></Project>").unwrap();
+    std::fs::write(pkg.join("Greet.fs"), "module Greet\n\nlet hello (name: string) : string = jsNative\nlet count (names: string list) : int = jsNative\n").unwrap();
+    std::fs::write(pkg.join("Greet.js"), "import { listToArray } from \"elc:runtime\";\nimport { mark } from \"./mark.js\";\nexport const Greet = { hello: name => mark + name, count: names => listToArray(names).length };\n").unwrap();
+    std::fs::write(pkg.join("mark.js"), "export const mark = \"MARK-HELLO \";\n").unwrap();
+    std::fs::write(pkg.join("Helpers.fs"), "module Helpers\n\nlet twice (name: string) : string = Greet.hello name + \" & \" + Greet.hello name\n").unwrap();
+    let project = |refs: &str| std::fs::write(app.join("P.fsproj"), format!("<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"src/App.fs\" />{}</ItemGroup></Project>", refs)).unwrap();
+    std::fs::write(app.join("src/App.fs"), "module App\n\nprintfn \"%s\" (Helpers.twice \"elc\")\nprintfn \"%d\" (Greet.count [ \"a\"; \"b\" ])\n").unwrap();
+    let run = |args: &[&str]| {
+        let res = elc().args(args).env("ELC_PACKAGE_SOURCES", tmp.join("feed")).env("PATH", "").output().unwrap();
+        (res.status.code(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr))))
+    };
+    let (app_dir, dist) = (app.to_string_lossy().to_string(), tmp.join("dist").to_string_lossy().to_string());
+    let expected = "MARK-HELLO elc & MARK-HELLO elc\n2\n";
+    let scripts = root().join("scripts");
+
+    project("<PackageReference Include=\"Greeter\" Version=\"1.0.0\" /><PackageReference Include=\"Fable.Core\" Version=\"5.2.0\" />");
+    let (code, output) = run(&["check", &app_dir]);
+    assert_eq!(code, Some(0), "check failed:\n{}", output);
+
+    // unbundled: the package's module is pre-bundled next to the compiled ones and imports the one runtime
+    let (code, output) = run(&["build", &app_dir, "--out", &dist, "--no-minify"]);
+    assert_eq!(code, Some(0), "the unbundled build failed:\n{}", output);
+    assert!(tmp.join("dist/Helpers.js").is_file(), "the package's F# file is a module of its own");
+    let module = std::fs::read_to_string(tmp.join("dist/_elc/npm/_pkg/Greeter/Greet.js")).unwrap();
+    assert!(module.contains("MARK-HELLO") && module.contains("\"/_elc/runtime.js\""), "the package's JavaScript is bundled around the runtime:\n{}", module);
+    if let Ok(out) = Command::new("node").arg("--import").arg(scripts.join("register.mjs")).arg(scripts.join("run-entry.mjs")).arg("App").env("ELC_DIST", tmp.join("dist")).output() {
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "stderr:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // bundled: one module
+    let (code, output) = run(&["build", &app_dir, "--out", &dist]);
+    assert_eq!(code, Some(0), "the build failed:\n{}", output);
+    let min = std::fs::read_to_string(tmp.join("dist/App.js")).unwrap();
+    assert!(min.contains("MARK-HELLO") && !min.contains("import") && !tmp.join("dist/_elc/npm").exists(), "the package is inlined:\n{}", min);
+    if let Ok(out) = Command::new("node").arg(tmp.join("dist/App.js")).output() {
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "stderr:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // a package that is not there, and one whose version is not exact
+    project("<PackageReference Include=\"Feliz\" Version=\"3.3.3\" />");
+    let (code, output) = run(&["check", &app_dir]);
+    assert!(code == Some(2) && output.contains("`Feliz` 3.3.3") && output.contains("elc restore"), "expected a package error:\n{}", output);
+    project("<PackageReference Include=\"Greeter\" Version=\"1.*\" />");
+    let (code, output) = run(&["build", &app_dir, "--out", &dist]);
+    assert!(code == Some(2) && output.contains("exact version"), "expected a version error:\n{}", output);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// `elc restore` is the one command that fetches. Here nothing has to be: the package is a local one and a package
+/// manager owns node_modules, so restore checks what is installed. An unreachable registry is an error, not a hang.
+#[test]
+fn restore_checks_what_a_package_manager_installed_and_reports_an_unreachable_registry() {
+    let tmp = std::env::temp_dir().join(format!("elc-restore-cli-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let pkg = tmp.join("feed/Ui/elc");
+    let app = tmp.join("app");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::write(pkg.join("Ui.fsproj"), "<Project><PropertyGroup><NpmDependencies><NpmPackage Name=\"fakepkg\" Version=\"gte 2.0.0 lt 3.0.0\" /></NpmDependencies></PropertyGroup><ItemGroup><Compile Include=\"Ui.fs\" /></ItemGroup></Project>").unwrap();
+    std::fs::write(pkg.join("Ui.fs"), "module Ui\n\nlet name : string = jsNative\n").unwrap();
+    std::fs::write(pkg.join("Ui.js"), "import { name } from \"fakepkg\";\nexport const Ui = { name };\n").unwrap();
+    let project = |refs: &str| std::fs::write(app.join("P.fsproj"), format!("<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><Compile Include=\"src/App.fs\" />{}</ItemGroup></Project>", refs)).unwrap();
+    std::fs::write(app.join("src/App.fs"), "module App\n\nprintfn \"%s\" Ui.name\n").unwrap();
+    std::fs::write(app.join("package-lock.json"), "{}").unwrap();
+    let run = |command: &str, extra: &[&str]| {
+        let res = elc().arg(command).arg(&app).args(extra).env("ELC_PACKAGE_SOURCES", tmp.join("feed")).env("ELC_PACKAGES", tmp.join("cache")).env("ELC_NUGET_URL", "http://127.0.0.1:1").env("ELC_NPM_URL", "http://127.0.0.1:1").env("PATH", "").output().unwrap();
+        (res.status.code(), strip_ansi(&format!("{}{}", String::from_utf8_lossy(&res.stdout), String::from_utf8_lossy(&res.stderr))))
+    };
+
+    project("<PackageReference Include=\"Ui\" Version=\"1.0.0\" />");
+    let (code, output) = run("restore", &[]);
+    assert!(code == Some(1) && output.contains("NPM PACKAGE NOT INSTALLED") && output.contains("npm install \"fakepkg@>=2.0.0 <3.0.0\""), "expected a missing npm package:\n{}", output);
+    // the build says the same thing in its own words, and points at restore
+    let (code, output) = run("build", &["--out", &tmp.join("dist").to_string_lossy()]);
+    assert!(code == Some(1) && output.contains("NPM PACKAGE") && output.contains("elc restore"), "expected the build to point at restore:\n{}", output);
+
+    let npm = app.join("node_modules/fakepkg");
+    std::fs::create_dir_all(&npm).unwrap();
+    std::fs::write(npm.join("package.json"), "{ \"name\": \"fakepkg\", \"version\": \"2.4.0\", \"type\": \"module\", \"main\": \"index.js\" }").unwrap();
+    std::fs::write(npm.join("index.js"), "export const name = \"MARK-FAKEPKG\";\n").unwrap();
+    let (code, output) = run("restore", &[]);
+    assert!(code == Some(0) && output.contains("1 NuGet package") && output.contains("npm packages are npm's"), "expected a restore with nothing to do:\n{}", output);
+    assert!(!app.join("elc.lock.json").exists(), "a local package and a package manager's npm packages leave nothing to lock");
+    let (code, output) = run("build", &["--out", &tmp.join("dist").to_string_lossy()]);
+    assert_eq!(code, Some(0), "the build failed:\n{}", output);
+    assert!(std::fs::read_to_string(tmp.join("dist/App.js")).unwrap().contains("MARK-FAKEPKG"), "the package's npm import is bundled");
+
+    // a package that has to be downloaded, and no registry to download it from
+    project("<PackageReference Include=\"Ui\" Version=\"1.0.0\" /><PackageReference Include=\"Elsewhere\" Version=\"1.0.0\" />");
+    let (code, output) = run("restore", &[]);
+    assert!(code == Some(1) && output.contains("DOWNLOAD FAILED") && output.contains("`Elsewhere` 1.0.0"), "expected a download error:\n{}", output);
     let _ = std::fs::remove_dir_all(&tmp);
 }

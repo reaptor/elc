@@ -81,9 +81,11 @@ def gen_module_fns(path, module_prefix_map=None):
             sig = " -> ".join([f"({t})" for t in tys] + [f"({ret})"]) if tys else ret
             emit(f"let _f{n} : {sig} = {cur_mod}.{name}")
 
-gen_members(root / "models" / "Feliz.fs")
-for f in ["Elmish.fs", "FSharpCore.fs"]:
-    gen_module_fns(root / "models" / f)
+# the Feliz and Elmish models are packages now (packages/)
+packages = root / "packages"
+gen_members(packages / "Elc.Feliz" / "elc" / "Feliz.fs")
+for f in [packages / "Elc.Elmish" / "elc" / "Elmish.fs", packages / "Elc.Elmish.React" / "elc" / "ElmishReact.fs", root / "models" / "FSharpCore.fs"]:
+    gen_module_fns(f)
 
 oracle = root / "scripts" / "oracle"
 (oracle / "Conformance.fs").write_text("\n".join(out) + "\n")

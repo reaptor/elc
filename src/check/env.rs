@@ -22,7 +22,8 @@ pub fn js_ident(name: &str) -> String {
 
 #[derive(Clone, Debug)]
 pub enum JsRef {
-    /// `$.path.to.fn` in the runtime (built-in model).
+    /// `$.path.to.fn` in the runtime (built-in model), or a member of a package's JavaScript module when the first
+    /// segment is `@<PackageId>/<Stem>`.
     Model(Vec<Sym>),
     /// Export named `export` from the user module of file `file`.
     User { file: u32, export: Sym },
@@ -110,6 +111,8 @@ pub struct TypeDef {
     pub nparams: usize,
     pub kind: TypeKindDef,
     pub file: u32,
+    /// `[<RequireQualifiedAccess>]`: cases and labels are only reachable as `Type.Case` / `Type.Label`.
+    pub rqa: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -139,6 +142,8 @@ pub struct Globals {
     pub auto_open: Vec<Sym>,
     /// Root namespaces/modules by simple name (visible without `open`).
     pub roots: HashMap<Sym, Sym>,
+    /// The package module (`<PackageId>/<Stem>`) whose `component` creates `[<ReactComponent("X", "pkg")>]` elements.
+    pub component_module: Option<Sym>,
 }
 
 impl Globals {

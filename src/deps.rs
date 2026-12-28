@@ -1,8 +1,11 @@
-//! npm dependencies: the packages that compiled modules import (and React, for the Feliz/Elmish runtime) are bundled
-//! with Rolldown, the bundler Vite uses, which is linked into elc (`bundler.rs`).
+//! npm dependencies: the packages that compiled modules import, and the JavaScript of the project's NuGet packages
+//! (`packages.rs`) with the npm packages it imports, are bundled with Rolldown, the bundler Vite uses, which is linked
+//! into elc (`bundler.rs`).
 //!
 //! Compiled modules import `/_elc/npm/<specifier>.js`: a generated entry stub per package specifier, which re-exports
-//! exactly the selectors that are used (`default`, names, and `$all` for a namespace import). Rolldown does not bundle
+//! exactly the selectors that are used (`default`, names, and `$all` for a namespace import). A model of a package
+//! is imported as `/_elc/npm/_pkg/<PackageId>/<Stem>.js`: the package's own module, bundled in the same run so that
+//! it shares React with everything else. Rolldown does not bundle
 //! CSS: a plugin records the stylesheets that packages import (and `importSideEffects "pkg/x.css"`), and elc copies them
 //! to `/_elc/npm/_css/` and links them in order.
 //!
@@ -19,11 +22,64 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::bundler;
+use crate::codegen::PACKAGE_DIR;
+use crate::packages::Package;
 
 /// Bump when the generated stubs or the bundler's options change shape, so old caches are not reused.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 /// Input name of the stub that imports the npm stylesheets (`importSideEffects "pkg/x.css"`).
 const CSS_ENTRY: &str = "$css";
+
+/// The JavaScript of a NuGet package: the modules behind its models and what they import.
+#[derive(Clone, PartialEq, Debug, Hash)]
+pub struct PackageJs {
+    pub id: String,
+    /// The package's `elc/` folder.
+    pub dir: PathBuf,
+    /// Stems of the model files: `<Stem>.js` is a module that compiled code imports.
+    pub entries: Vec<String>,
+    /// npm packages the JavaScript imports.
+    pub npm: Vec<String>,
+    /// Changes when a file of the folder does, so a package edited in place is bundled again.
+    pub fingerprint: u64,
+}
+
+impl PackageJs {
+    pub fn of(p: &Package) -> PackageJs {
+        let mut h = DefaultHasher::new();
+        p.version.hash(&mut h);
+        for f in package_files(&p.dir) {
+            f.hash(&mut h);
+            std::fs::metadata(p.dir.join(&f)).ok().and_then(|m| m.modified().ok().map(|t| (t, m.len()))).hash(&mut h);
+        }
+        PackageJs {
+            id: p.id.clone(),
+            dir: p.dir.clone(),
+            entries: p.models.iter().filter_map(|m| m.file_stem().map(|s| s.to_string_lossy().to_string())).collect(),
+            npm: p.npm.iter().map(|d| d.name.clone()).collect(),
+            fingerprint: h.finish(),
+        }
+    }
+}
+
+/// The files of a package's `elc/` folder that are not F#, relative to it, in name order.
+fn package_files(dir: &Path) -> Vec<PathBuf> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(base, &p, out);
+            } else if !p.extension().is_some_and(|x| x == "fs" || x == "fsproj") {
+                out.extend(p.strip_prefix(base).ok().map(Path::to_path_buf));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
 
 #[derive(Default, Clone, PartialEq, Debug)]
 pub struct Requirements {
@@ -31,20 +87,16 @@ pub struct Requirements {
     pub js: BTreeMap<String, BTreeSet<String>>,
     /// stylesheets from npm packages
     pub css: BTreeSet<String>,
+    /// the JavaScript of the project's NuGet packages
+    pub packages: Vec<PackageJs>,
 }
 
 impl Requirements {
     pub fn is_empty(&self) -> bool {
-        self.js.is_empty() && self.css.is_empty()
+        self.js.is_empty() && self.css.is_empty() && self.packages.is_empty()
     }
     pub fn add(&mut self, spec: &str, selector: &str) {
         self.js.entry(spec.to_string()).or_default().insert(selector.to_string());
-    }
-    /// What runtime/react.js imports.
-    pub fn add_react_runtime(&mut self) {
-        self.add("react", "createElement");
-        self.add("react", "Fragment");
-        self.add("react-dom/client", "createRoot");
     }
 }
 
@@ -127,22 +179,25 @@ fn install_hint(pkgs: &str) -> String {
 
 /// Every package that `reqs` names must be installed in one of `nms`.
 fn check_installed(root: &Path, nms: &[PathBuf], reqs: &Requirements) -> Result<(), Vec<DepsError>> {
-    if nms.is_empty() && root.join("package.json").is_file() {
+    if nms.is_empty() && (root.join("package.json").is_file() || reqs.packages.iter().any(|p| !p.npm.is_empty())) {
         return Err(vec![DepsError::new("NPM PACKAGES NOT INSTALLED", "This project's npm packages (React, ...) are not installed yet: there is no node_modules directory.")
-            .hint("Run `bun install` (or `npm install`) in the project directory.")]);
+            .hint(format!("Run `{}` in the project directory (or `npm install` / `bun install`, if you use one of them).", crate::packages::restore_command()))]);
     }
     let mut errs = Vec::new();
+    // what a NuGet package needs is `elc restore`'s to install
+    for p in &reqs.packages {
+        let missing: Vec<&str> = p.npm.iter().map(|n| n.as_str()).filter(|n| find_package(nms, n).is_none()).collect();
+        if !missing.is_empty() {
+            errs.push(
+                DepsError::new("NPM PACKAGE NOT INSTALLED", format!("The package `{}` needs the npm package{} {}, which {} not in node_modules.", p.id, if missing.len() == 1 { "" } else { "s" }, missing.iter().map(|m| format!("`{}`", m)).collect::<Vec<_>>().join(", "), if missing.len() == 1 { "is" } else { "are" }))
+                    .hint(format!("Run `{}` in the project directory.", crate::packages::restore_command())),
+            );
+        }
+    }
     let mut pkgs: BTreeSet<&str> = reqs.js.keys().map(|s| package_name(s)).collect();
     pkgs.extend(reqs.css.iter().map(|s| package_name(s)));
-    let react_missing = ["react", "react-dom"].iter().filter(|p| pkgs.contains(**p) && find_package(nms, p).is_none()).count();
-    if react_missing > 0 {
-        errs.push(
-            DepsError::new("REACT NOT INSTALLED", "The Feliz/Elmish runtime renders with React, but `react` and `react-dom` are not installed in node_modules.")
-                .hint(install_hint("react react-dom")),
-        );
-    }
     for p in &pkgs {
-        if matches!(*p, "react" | "react-dom") || find_package(nms, p).is_some() {
+        if find_package(nms, p).is_some() {
             continue;
         }
         errs.push(
@@ -194,6 +249,24 @@ fn write_stubs(dir: &Path, reqs: &Requirements) -> std::io::Result<Vec<(String, 
     Ok(stubs)
 }
 
+/// Copy the JavaScript of the packages into `dir/<PackageId>/`. Returns `(name, path)` of each module that compiled
+/// code imports, as bundler inputs named like the URL they are served at.
+fn stage_packages(dir: &Path, packages: &[PackageJs]) -> std::io::Result<Vec<(String, String)>> {
+    let mut entries = Vec::new();
+    for p in packages {
+        let dest = dir.join(&p.id);
+        for f in package_files(&p.dir) {
+            let to = dest.join(&f);
+            std::fs::create_dir_all(to.parent().unwrap_or(&dest))?;
+            std::fs::copy(p.dir.join(&f), to)?;
+        }
+        for stem in &p.entries {
+            entries.push((format!("{}/{}/{}", PACKAGE_DIR, p.id, stem), dest.join(format!("{}.js", stem)).to_string_lossy().to_string()));
+        }
+    }
+    Ok(entries)
+}
+
 /// Copy the stylesheets that a bundle imports (absolute paths, in evaluation order) into `<dest>/_css/`, where `dest`
 /// is what is served as /_elc/npm/. Returns their URLs, to link in that order.
 fn publish_css(nms: &[PathBuf], css_files: &[String], dest: &Path) -> Result<Vec<String>, Vec<DepsError>> {
@@ -226,12 +299,13 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
     FORMAT.hash(&mut h);
     reqs.js.hash(&mut h);
     reqs.css.hash(&mut h);
+    reqs.packages.hash(&mut h);
     bundler::VERSION.hash(&mut h);
     (mode == Mode::Prod).hash(&mut h);
     let mut dirs: Vec<PathBuf> = vec![root.to_path_buf()];
     dirs.extend(nms.iter().filter_map(|nm| nm.parent().map(Path::to_path_buf)));
     for d in &dirs {
-        for f in ["package.json", "package-lock.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml"] {
+        for f in ["package.json", crate::restore::LOCK_FILE].into_iter().chain(crate::restore::PACKAGE_MANAGER_LOCKS.iter().map(|(f, _)| *f)) {
             if let Ok(bytes) = std::fs::read(d.join(f)) {
                 f.hash(&mut h);
                 bytes.hash(&mut h);
@@ -251,13 +325,15 @@ pub fn ensure(root: &Path, reqs: &Requirements, mode: Mode) -> Result<DepsOut, V
     let src = root.join(".elc").join("deps-src").join(&tag);
     let _ = std::fs::remove_dir_all(&src);
     let io = |e: std::io::Error| vec![DepsError::new("CANNOT WRITE", format!("I could not write to {}: {}", src.display(), e))];
-    let input = write_stubs(&src, reqs).map_err(io)?;
+    let mut input = write_stubs(&src, reqs).map_err(io)?;
+    let pkg_src = src.join(PACKAGE_DIR);
+    input.extend(stage_packages(&pkg_src, &reqs.packages).map_err(io)?);
     let tmp = deps_root.join(format!("{}.tmp{}", tag, std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(io)?;
 
     // 4. run Rolldown
-    let css_files = match bundler::bundle_npm(root, &input, &tmp, mode == Mode::Prod, CSS_ENTRY) {
+    let css_files = match bundler::bundle_npm(root, &input, &pkg_src, &tmp, mode == Mode::Prod, CSS_ENTRY) {
         Ok(css) => css,
         Err(failures) => {
             let _ = std::fs::remove_dir_all(&tmp);
@@ -426,13 +502,16 @@ pub fn bundle_app(root: &Path, modules: &[(&str, &str)], entry: &str, reqs: &Req
     for (stem, js) in modules {
         // the stylesheets the F# code names are imported last: they come after the packages' own
         let css = if *stem == entry && !reqs.css.is_empty() { format!("\nimport \"/_elc/npm/{}.js\";\n", CSS_ENTRY) } else { String::new() };
-        std::fs::write(src.join(format!("{}.js", stem)), format!("{}{}", js, css)).map_err(io)?;
+        let dest = src.join(format!("{}.js", stem));
+        std::fs::create_dir_all(dest.parent().unwrap_or(&src)).map_err(io)?;
+        std::fs::write(dest, format!("{}{}", js, css)).map_err(io)?;
     }
     // client.js is the dev overlay
     for (name, text) in crate::assets::RUNTIME_FILES.iter().filter(|(n, _)| *n != "client.js") {
         std::fs::write(src.join("_elc").join(name), text).map_err(io)?;
     }
     write_stubs(&src.join("_elc").join("npm"), reqs).map_err(io)?;
+    stage_packages(&src.join("_elc").join("npm").join(PACKAGE_DIR), &reqs.packages).map_err(io)?;
     let url_path = |p: &Path| p.to_string_lossy().replace('\\', "/");
     let stems: Vec<&str> = modules.iter().map(|(stem, _)| *stem).collect();
     let css_files = bundler::bundle_app(&url_path(root), &url_path(&src), &stems, entry, &url_path(&out), CSS_ENTRY)

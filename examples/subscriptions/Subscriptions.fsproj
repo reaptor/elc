@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Library</OutputType>
+    <NoWarn>FS0988;NU1701</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/App.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Elc.Feliz" Version="0.1.0" />
+    <PackageReference Include="Elc.Elmish" Version="0.1.0" />
+    <PackageReference Include="Elc.Elmish.React" Version="0.1.0" />
+  </ItemGroup>
+</Project>

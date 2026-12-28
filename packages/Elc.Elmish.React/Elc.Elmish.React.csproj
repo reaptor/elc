@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!-- A C# project only because it has nothing to compile: an F# project without files does not build. -->
+    <PropertyGroup>
+        <PackageId>Elc.Elmish.React</PackageId>
+        <Description>Elmish.React and Elmish.HMR for elc: the elc folder holds the model and runtime elc compiles against; dotnet and Fable get the real packages through this one.</Description>
+    </PropertyGroup>
+    <ItemGroup>
+        <PackageReference Include="Fable.Elmish.React" Version="5.6.0" />
+        <PackageReference Include="Fable.Elmish.HMR" Version="9.0.0" />
+        <ProjectReference Include="../Elc.Feliz/Elc.Feliz.csproj" />
+        <ProjectReference Include="../Elc.Elmish/Elc.Elmish.csproj" />
+    </ItemGroup>
+</Project>

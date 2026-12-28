@@ -292,7 +292,8 @@ impl<'g> Checker<'g> {
             match d {
                 Decl::Open(p) => {
                     let parts: Vec<&str> = p.parts.iter().map(|x| &*x.name).collect();
-                    if let Some(m) = self.scope.find_module_path(self.g, &parts) {
+                    // every namespace the path names is opened (see sigs.rs `open`)
+                    for m in self.scope.find_module_paths(self.g, &parts).into_iter().rev() {
                         self.touch_module(&m);
                         self.scope.open_module(m);
                     }

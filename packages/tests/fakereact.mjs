@@ -1,8 +1,6 @@
-// A stand-in for react / react-dom/client, installed into the runtime with setReact / setCreateRoot, so the Feliz DSL and
-// the Elmish loop can be tested with plain node and no npm packages. Elements have React's shape: {type, key, props}
-// with the children in props.children (a single child is not wrapped in an array).
-import { setReact } from "../../runtime/feliz.js";
-import { setCreateRoot } from "../../runtime/elmish.js";
+// A stand-in for react and react-dom/client (hooks.mjs resolves both to this file), so the Feliz DSL and the Elmish
+// loop can be tested with plain node and no npm packages. Elements have React's shape: {type, key, props} with the
+// children in props.children (a single child is not wrapped in an array).
 
 export const Fragment = Symbol.for("react.fragment");
 
@@ -18,19 +16,20 @@ export function createElement(type, config, ...children) {
   return { $$typeof: Symbol.for("react.transitional.element"), type, key, props };
 }
 
-/** Install the fake React; returns the list of roots created by Program.run. */
+const roots = [];
+
+export function createRoot(container, options) {
+  const root = {
+    container, options, tree: undefined, renders: 0, unmounted: false,
+    render(el) { if (this.unmounted) throw new Error("render after unmount"); this.tree = el; this.renders++; },
+    unmount() { this.unmounted = true; this.tree = undefined; },
+  };
+  roots.push(root);
+  return root;
+}
+
+/** The roots created by Program.run, oldest first. */
 export function installReact() {
-  const roots = [];
-  setReact({ createElement, Fragment });
-  setCreateRoot((container, options) => {
-    const root = {
-      container, options, tree: undefined, renders: 0, unmounted: false,
-      render(el) { if (this.unmounted) throw new Error("render after unmount"); this.tree = el; this.renders++; },
-      unmount() { this.unmounted = true; this.tree = undefined; },
-    };
-    roots.push(root);
-    return root;
-  });
   return roots;
 }
 

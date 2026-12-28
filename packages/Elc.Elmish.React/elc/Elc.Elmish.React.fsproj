@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <NpmDependencies>
+      <NpmPackage Name="react-dom" Version="gte 19.0.0 lt 20.0.0" />
+    </NpmDependencies>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ElmishReact.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Elc.Feliz" Version="0.1.0" />
+    <PackageReference Include="Elc.Elmish" Version="0.1.0" />
+  </ItemGroup>
+</Project>

@@ -1,8 +1,8 @@
 //! Dev server: static files, compiled modules, Server-Sent Events, file watching and incremental rebuilds.
 use crate::assets;
-use crate::diag::{self, SourceFile};
+use crate::diag::{self, DiagView};
 use crate::driver::Driver;
-use crate::project;
+use crate::project::{self, ProjectSpec};
 use notify::{RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -27,9 +27,74 @@ struct State {
     deps_dir: Option<PathBuf>,
     deps_hash: Option<u64>,
     deps_css: Vec<String>,
+    spa_fallback: bool,
 }
 
 type Shared = Arc<Mutex<State>>;
+
+/// How to run the dev server. `DevConfig::new(spec, port)` is `elc dev`; a tool that generates part of the project
+/// (file-based routes, say) hooks into the build loop instead of running a second watcher.
+pub struct DevConfig {
+    pub project: ProjectSpec,
+    /// 0 = any free port (reported to `on_ready`).
+    pub port: u16,
+    /// Serve index.html for unknown paths without a file extension, so a path-routed app survives a reload.
+    pub spa_fallback: bool,
+    /// Directories (relative to the root) whose changes are not a reason to build or reload: what `pre_build` writes.
+    pub watch_ignore: Vec<PathBuf>,
+    /// File names that trigger a build although they are not F# (inputs of `pre_build`, e.g. `route.json`).
+    pub rebuild_on: Vec<String>,
+    pub hooks: Hooks,
+}
+
+impl DevConfig {
+    pub fn new(project: ProjectSpec, port: u16) -> DevConfig {
+        DevConfig { project, port, spa_fallback: false, watch_ignore: Vec::new(), rebuild_on: Vec::new(), hooks: Hooks::default() }
+    }
+}
+
+#[derive(Default)]
+pub struct Hooks {
+    /// Runs before the project is loaded, on every build. An error is shown like a compile error (terminal and
+    /// browser overlay) and the build is skipped.
+    pub pre_build: Option<Box<dyn FnMut(&PreBuild) -> Result<(), Vec<HookError>> + Send>>,
+    /// Runs after every build, successful or not.
+    pub post_build: Option<Box<dyn FnMut(&BuildReport) + Send>>,
+    /// Runs once, when the server is listening and the first build is done. Replaces elc's own banner.
+    pub on_ready: Option<Box<dyn FnOnce(&ServerInfo) + Send>>,
+}
+
+pub struct PreBuild<'a> {
+    /// The build that happens before the server starts listening.
+    pub first: bool,
+    /// The files whose change triggered this build (empty for the first one).
+    pub changed: &'a [PathBuf],
+}
+
+#[derive(Clone, Debug)]
+pub struct HookError {
+    pub title: String,
+    pub message: String,
+    /// The file the problem is in, as it should be shown (relative to the root), if any.
+    pub file: Option<String>,
+}
+
+pub struct BuildReport {
+    pub ok: bool,
+    pub errors: usize,
+    pub warnings: usize,
+    /// Number of source files in the project.
+    pub files: usize,
+    pub elapsed: Duration,
+    pub diagnostics: Vec<DiagView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ServerInfo {
+    pub port: u16,
+    pub url: String,
+    pub root: PathBuf,
+}
 
 fn ignore_path(p: &Path) -> bool {
     p.components().any(|c| {
@@ -45,44 +110,51 @@ fn hash_str(s: &str) -> u64 {
     h.finish()
 }
 
-fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload: bool) {
+/// A build that could not start (the project file, a `pre_build` hook): shown like a compile error.
+fn fail_build(shared: &Shared, hooks: &mut Hooks, first: bool, t0: Instant, views: Vec<DiagView>) {
+    let mut st = shared.lock().unwrap();
+    st.version += 1;
+    st.ok = false;
+    st.status = json!({"type": "error", "version": st.version, "diagnostics": views.iter().map(|v| v.to_json()).collect::<Vec<_>>()});
+    for v in &views {
+        let at = if v.file.is_empty() { String::new() } else { format!(" ({})", v.file) };
+        eprintln!("\x1b[31;1m-- {}{}\x1b[0m\n\n{}\n", v.title, at, v.message);
+    }
+    if !first {
+        broadcast(&mut st);
+    }
+    drop(st);
+    if let Some(post) = hooks.post_build.as_mut() {
+        post(&BuildReport { ok: false, errors: views.len(), warnings: 0, files: 0, elapsed: t0.elapsed(), diagnostics: views });
+    }
+}
+
+fn rebuild(driver: &mut Driver, spec: &ProjectSpec, hooks: &mut Hooks, shared: &Shared, first: bool, reload: bool, changed: &[PathBuf]) {
     let t0 = Instant::now();
-    let proj = match project::load(dir) {
-        Ok(p) => p,
-        Err(e) => {
-            let mut st = shared.lock().unwrap();
-            st.version += 1;
-            st.ok = false;
-            st.status = json!({"type": "error", "version": st.version, "diagnostics": [{
-                "file": "", "line": 0, "col": 0, "endLine": 0, "endCol": 0, "code": "project", "severity": "error",
-                "title": "PROJECT PROBLEM", "message": e.clone(), "rendered": e }]});
-            eprintln!("\x1b[31merror:\x1b[0m {}", e);
-            broadcast(&mut st);
-            return;
+    if let Some(pre) = hooks.pre_build.as_mut() {
+        if let Err(errs) = pre(&PreBuild { first, changed }) {
+            let views = errs.iter().map(|e| DiagView::project("hook", &e.title, e.file.as_deref().unwrap_or(""), &e.message)).collect();
+            return fail_build(shared, hooks, first, t0, views);
         }
+    }
+    let proj = match project::load_spec(spec) {
+        Ok(p) => p,
+        Err(e) => return fail_build(shared, hooks, first, t0, vec![DiagView::project("project", "PROJECT PROBLEM", "", &e)]),
     };
-    let read_errors = driver.set_files(&proj.files, &proj.root);
+    let read_errors = driver.set_project(&proj);
     let res = driver.build();
     let elapsed = t0.elapsed();
     // collect diagnostics
-    let mut all: Vec<Value> = Vec::new();
-    for e in &read_errors {
-        all.push(json!({"file": "", "line": 0, "col": 0, "endLine": 0, "endCol": 0, "code": "io", "severity": "error", "title": "FILE PROBLEM", "message": e, "rendered": e}));
-    }
-    for (f, o) in driver.files.iter().zip(res.outputs.iter()) {
-        for d in &o.diags {
-            let sf = SourceFile { path: &f.display, text: &f.text, index: f.line_index() };
-            all.push(diag::to_json(d, Some(&sf)));
-        }
-    }
+    let mut all: Vec<DiagView> = read_errors.iter().map(|e| DiagView::project("io", "FILE PROBLEM", "", e)).collect();
+    all.extend(driver.views(&res));
     let mut text = driver.render_all(&res, true);
-    // problems of the project as a whole: a file that clashes with a compiled module, then the npm packages
-    // (and React, for Feliz/Elmish), which are pre-bundled with Rolldown and cached until they change
+    // problems of the project as a whole: a file that clashes with a compiled module, then the npm packages and
+    // the JavaScript of the NuGet packages, which are pre-bundled with Rolldown and cached until they change
     let mut deps: Option<crate::deps::DepsOut> = None;
     let mut extra: Vec<(Option<usize>, diag::Diagnostic)> = Vec::new();
     if res.ok && read_errors.is_empty() {
         extra = driver.output_collisions(&proj.root);
-        let reqs = Driver::npm_requirements(&res);
+        let reqs = driver.npm_requirements(&res);
         if extra.is_empty() && !reqs.is_empty() {
             let t1 = Instant::now();
             match crate::deps::ensure(&proj.root, &reqs, crate::deps::Mode::Dev) {
@@ -96,21 +168,13 @@ fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload
             }
         }
     }
-    for (fi, d) in &extra {
-        match fi.and_then(|i| driver.files.get(i)) {
-            Some(f) => {
-                let sf = SourceFile { path: &f.display, text: &f.text, index: f.line_index() };
-                all.push(diag::to_json(d, Some(&sf)));
-            }
-            None => all.push(diag::to_json(d, None)),
-        }
-    }
+    all.extend(driver.views_of(&extra));
     text.push_str(&driver.render_deps(&extra, true));
     let deps_failed = extra.len();
     let mut st = shared.lock().unwrap();
     st.version += 1;
     st.root = proj.root.clone();
-    st.entry = driver.files.last().map(|f| f.stem.clone()).unwrap_or_default();
+    st.entry = driver.files.last().map(|f| f.id.clone()).unwrap_or_default();
     let ok = res.ok && read_errors.is_empty() && deps_failed == 0;
     st.ok = ok;
     // new npm bundle: the page must reload (hot-swapping modules across two React instances would break)
@@ -134,26 +198,28 @@ fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload
         for (f, o) in driver.files.iter().zip(res.outputs.iter()) {
             if let Some(js) = &o.js {
                 let mut js = js.clone();
-                for (stem, v) in &vers {
-                    js = js.replace(&format!(" from \"/{}.js\";\n", stem), &format!(" from \"/{}.js?v={}\";\n", stem, v));
+                for (id, v) in &vers {
+                    js = js.replace(&format!(" from \"/{}.js\";\n", id), &format!(" from \"/{}.js?v={}\";\n", id, v));
                 }
                 let h = hash_str(&js);
-                let ver = match st.mod_vers.get(&f.stem) {
+                let ver = match st.mod_vers.get(&f.id) {
                     Some((ph, pv)) if *ph == h => pv.clone(),
                     _ => format!("{:x}-{}", h, build),
                 };
-                vers.insert(f.stem.clone(), ver.clone());
-                new_vers.insert(f.stem.clone(), (h, ver));
-                st.modules.insert(f.stem.clone(), js);
+                vers.insert(f.id.clone(), ver.clone());
+                new_vers.insert(f.id.clone(), (h, ver));
+                st.modules.insert(f.id.clone(), js);
             }
         }
         st.mod_vers = new_vers;
         let hot = !reload && st.types_hash == Some(res.types_hash);
         st.types_hash = Some(res.types_hash);
         let entry_url = format!("/{}.js?v={}", st.entry, vers.get(&st.entry).cloned().unwrap_or_default());
-        st.status = json!({"type": "ok", "version": st.version, "entryUrl": entry_url, "hot": hot, "reload": reload, "warnings": all});
+        let all_json: Vec<Value> = all.iter().map(|v| v.to_json()).collect();
+        st.status = json!({"type": "ok", "version": st.version, "entryUrl": entry_url, "hot": hot, "reload": reload, "warnings": all_json});
     } else {
-        st.status = json!({"type": "error", "version": st.version, "diagnostics": all});
+        let all_json: Vec<Value> = all.iter().map(|v| v.to_json()).collect();
+        st.status = json!({"type": "error", "version": st.version, "diagnostics": all_json});
     }
     drop(st);
     if !text.is_empty() {
@@ -174,6 +240,11 @@ fn rebuild(driver: &mut Driver, dir: &Path, shared: &Shared, first: bool, reload
     let mut st = shared.lock().unwrap();
     if !first {
         broadcast(&mut st);
+    }
+    drop(st);
+    if let Some(post) = hooks.post_build.as_mut() {
+        let errors = res.errors + deps_failed + read_errors.len();
+        post(&BuildReport { ok, errors, warnings: res.warnings, files: driver.files.len(), elapsed, diagnostics: all });
     }
 }
 
@@ -296,8 +367,8 @@ fn handle(mut stream: TcpStream, shared: Shared) {
         }
         return;
     }
-    // compiled modules are served from the root: /<Module>.js
-    if let Some(js) = path.strip_prefix('/').and_then(|name| name.strip_suffix(".js")).and_then(|stem| st.modules.get(stem)) {
+    // compiled modules are served from the root: /<id>.js
+    if let Some(js) = path.strip_prefix('/').and_then(|name| name.strip_suffix(".js")).and_then(|id| st.modules.get(id)) {
         let js = js.clone();
         drop(st);
         respond(&mut stream, "200 OK", "text/javascript; charset=utf-8", js.as_bytes());
@@ -308,13 +379,16 @@ fn handle(mut stream: TcpStream, shared: Shared) {
     let version = st.version;
     let entry = st.entry.clone();
     let css = st.deps_css.clone();
+    let spa_fallback = st.spa_fallback;
     drop(st);
     let rel = path.trim_start_matches('/');
-    if rel.is_empty() || rel == "index.html" {
+    let index = |stream: &mut TcpStream| {
         let html = std::fs::read_to_string(root.join("index.html")).unwrap_or_else(|_| assets::default_index_html(&entry, false));
         let html = inject_dev(&html, version, &css);
-        respond(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes());
-        return;
+        respond(stream, "200 OK", "text/html; charset=utf-8", html.as_bytes());
+    };
+    if rel.is_empty() || rel == "index.html" {
+        return index(&mut stream);
     }
     if rel.contains("..") {
         respond(&mut stream, "403 Forbidden", "text/plain", b"forbidden");
@@ -328,6 +402,10 @@ fn handle(mut stream: TcpStream, shared: Shared) {
                 return;
             }
         }
+    }
+    // a page of a path-routed app (`/admin/users/5`): the app's router takes it from there
+    if spa_fallback && !rel.rsplit('/').next().unwrap_or("").contains('.') {
+        return index(&mut stream);
     }
     respond(&mut stream, "404 Not Found", "text/plain", b"not found");
 }
@@ -350,8 +428,22 @@ fn urlencoding_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-pub fn run(dir: PathBuf, port: u16) {
-    let dir = if dir.is_file() { dir.parent().unwrap().to_path_buf() } else { dir };
+/// `elc dev`: serve until the process is stopped; a port that cannot be bound ends it.
+pub fn run(spec: ProjectSpec, port: u16) {
+    if let Err(e) = serve(DevConfig::new(spec, port)) {
+        eprintln!("{}", e);
+        std::process::exit(1);
+    }
+}
+
+/// Run the dev server. Returns only on a start-up error (the port is taken); otherwise it serves until the
+/// process ends.
+pub fn serve(cfg: DevConfig) -> Result<(), String> {
+    let DevConfig { project: spec, port, spa_fallback, watch_ignore, rebuild_on, mut hooks } = cfg;
+    // the web root: given, else the directory of the entry project
+    let dir = spec.root.clone().unwrap_or_else(|| if spec.entry.is_file() { spec.entry.parent().unwrap().to_path_buf() } else { spec.entry.clone() });
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on port {}: {}", port, e))?;
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
     let shared: Shared = Arc::new(Mutex::new(State {
         version: 0,
         ok: false,
@@ -365,17 +457,16 @@ pub fn run(dir: PathBuf, port: u16) {
         deps_dir: None,
         deps_hash: None,
         deps_css: Vec::new(),
+        spa_fallback,
     }));
     let mut driver = Driver::new();
-    rebuild(&mut driver, &dir, &shared, true, false);
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("cannot listen on port {}: {}", port, e);
-            std::process::exit(1);
-        }
-    };
-    eprintln!("\n  elc dev server running at \x1b[36mhttp://localhost:{}/\x1b[0m  (watching {})\n", port, dir.display());
+    rebuild(&mut driver, &spec, &mut hooks, &shared, true, false, &[]);
+    // referenced projects outside the root are watched too
+    let watch_dirs = project::load_spec(&spec).map(|p| p.watch).unwrap_or_else(|_| vec![dir.clone()]);
+    match hooks.on_ready.take() {
+        Some(ready) => ready(&ServerInfo { port, url: format!("http://localhost:{}/", port), root: dir.clone() }),
+        None => eprintln!("\n  elc dev server running at \x1b[36mhttp://localhost:{}/\x1b[0m  (watching {})\n", port, dir.display()),
+    }
     // keep-alive pings
     {
         let shared = shared.clone();
@@ -388,45 +479,63 @@ pub fn run(dir: PathBuf, port: u16) {
     // watcher + rebuild loop
     {
         let shared = shared.clone();
-        let dir2 = dir.clone();
+        // the watcher reports resolved paths (/private/var/… for /var/… on macOS)
+        let roots: Vec<PathBuf> = [Some(dir.clone()), dir.canonicalize().ok()].into_iter().flatten().collect();
         std::thread::spawn(move || {
             let (tx, rx) = mpsc::channel();
             let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 let _ = tx.send(res);
             })
             .expect("cannot create file watcher");
-            watcher.watch(&dir2, RecursiveMode::Recursive).expect("cannot watch project directory");
+            for d in &watch_dirs {
+                watcher.watch(d, RecursiveMode::Recursive).expect("cannot watch project directory");
+            }
             loop {
                 let Ok(first) = rx.recv() else { break };
                 let mut code = false;
                 let mut reload = false;
+                let mut changed: Vec<PathBuf> = Vec::new();
                 let mut check = |r: notify::Result<notify::Event>| {
                     if let Ok(ev) = r {
                         if matches!(ev.kind, notify::EventKind::Access(_)) {
                             return;
                         }
                         for p in &ev.paths {
-                            if ignore_path(p.strip_prefix(&dir2).unwrap_or(p)) {
+                            let rel = roots.iter().find_map(|r| p.strip_prefix(r).ok()).unwrap_or(p);
+                            if ignore_path(rel) || watch_ignore.iter().any(|i| rel.starts_with(i)) {
                                 continue;
                             }
                             let fname = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                            if matches!(fname.as_str(), "package.json" | "package-lock.json" | "bun.lock" | "bun.lockb" | "yarn.lock" | "pnpm-lock.yaml") {
+                            let mut note = |code: &mut bool| {
+                                *code = true;
+                                if !changed.contains(p) {
+                                    changed.push(p.clone());
+                                }
+                            };
+                            if fname == "package.json" || fname == crate::restore::LOCK_FILE || crate::restore::PACKAGE_MANAGER_LOCKS.iter().any(|(f, _)| *f == fname) {
                                 // npm dependencies changed: re-check them (a new bundle reloads the page)
-                                code = true;
+                                note(&mut code);
+                                continue;
+                            }
+                            if rebuild_on.iter().any(|n| *n == fname) {
+                                note(&mut code);
                                 continue;
                             }
                             let ext = p.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
                             match ext.as_str() {
-                                "fs" => code = true,
+                                "fs" => note(&mut code),
                                 "fsproj" | "html" => {
-                                    code = true;
+                                    note(&mut code);
                                     reload = true;
                                 }
                                 "js" => {
                                     reload = true;
                                     // named like a compiled module (/<Module>.js): the build reports or clears the collision
-                                    let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
-                                    code |= driver.files.iter().any(|f| f.stem.to_lowercase() == stem);
+                                    let id = rel.with_extension("").to_string_lossy().replace('\\', "/").to_lowercase();
+                                    let id = id.strip_prefix("public/").unwrap_or(&id);
+                                    if driver.files.iter().any(|f| f.id.to_lowercase() == id) {
+                                        note(&mut code);
+                                    }
                                 }
                                 "css" | "mjs" | "json" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "ico" | "woff2" => reload = true,
                                 _ => {}
@@ -440,7 +549,7 @@ pub fn run(dir: PathBuf, port: u16) {
                     check(more);
                 }
                 if code {
-                    rebuild(&mut driver, &dir2, &shared, false, reload);
+                    rebuild(&mut driver, &spec, &mut hooks, &shared, false, reload, &changed);
                 } else if reload {
                     let mut st = shared.lock().unwrap();
                     st.version += 1;
@@ -461,4 +570,5 @@ pub fn run(dir: PathBuf, port: u16) {
             std::thread::spawn(move || handle(s, shared));
         }
     }
+    Ok(())
 }

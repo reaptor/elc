@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <NpmDependencies>
+      <NpmPackage Name="react" Version="gte 19.0.0 lt 20.0.0" />
+    </NpmDependencies>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Feliz.fs" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,4 @@
+# `cargo test` and `cargo run` take the Elc.* packages from this repository (packages/<Id>/elc/) instead of the
+# cache that `elc restore` fills, so nothing here needs the network.
+[env]
+ELC_PACKAGE_SOURCES = { value = "packages", relative = true }

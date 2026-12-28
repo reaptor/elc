@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>
+  <ItemGroup>
+    <!-- <Compile Include="src/Removed.fs" /> -->
+    <Compile Include="src/Shared.fs" />
+    <Compile Include="src/Pages/Layout.fs" />
+    <Compile Include="src/Pages/Page.fs" />
+    <Compile Include="src/Pages/Admin/Layout.fs" />
+    <Compile Include="src/Pages/Admin/Page.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="gen/Base/Base.fsproj" />
+  </ItemGroup>
+</Project>

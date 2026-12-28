@@ -21,8 +21,20 @@ pub struct SigResult {
     pub declared: Vec<Sym>,
 }
 
-/// First segment of `JsRef::Model` paths that live in /_elc/react.js instead of /_elc/runtime.js.
-pub const REACT_RUNTIME: &str = "$R";
+/// First character of the first segment of a `JsRef::Model` path that lives in a package's JavaScript module
+/// (`@<PackageId>/<Stem>`) instead of /_elc/runtime.js.
+pub const PACKAGE_MODULE: char = '@';
+
+/// Where a file comes from, which decides what its `jsNative` bindings mean.
+#[derive(Clone, Copy, Debug)]
+pub enum Origin<'a> {
+    /// A model built into elc: bindings are members of the runtime (`$`).
+    Builtin,
+    /// A model file of a package: bindings are members of its JavaScript module `<PackageId>/<Stem>`.
+    Package(&'a str),
+    /// A source file: bindings need `[<Emit>]`, `[<Import>]` or `[<Global>]`.
+    User,
+}
 
 pub fn attr<'a>(attrs: &'a [Attr], name: &str) -> Option<&'a Attr> {
     attrs.iter().find(|a| a.name == name)
@@ -72,8 +84,10 @@ fn is_react_imported(e: &Expr) -> bool {
     }
 }
 
+const REACT_ELEMENT: &str = "Feliz.ReactElement";
+
 fn is_react_element(t: &Ty) -> bool {
-    matches!(&**t, TyK::Con(n, a) if &**n == "Feliz.ReactElement" && a.is_empty())
+    matches!(&**t, TyK::Con(n, a) if &**n == REACT_ELEMENT && a.is_empty())
 }
 
 /// How a component parameter of type `t` is passed to JavaScript (Fable's interop conventions), or why it cannot be.
@@ -127,7 +141,8 @@ pub struct SigCtx<'a> {
     declared: Vec<Sym>,
 }
 
-pub fn collect(g: &mut Globals, file_idx: u32, file: &File, builtin: bool, stem: &str) -> SigResult {
+pub fn collect(g: &mut Globals, file_idx: u32, file: &File, origin: Origin, stem: &str) -> SigResult {
+    let builtin = !matches!(origin, Origin::User);
     let mut cx = SigCtx {
         g,
         scope: Scope::default(),
@@ -135,8 +150,10 @@ pub fn collect(g: &mut Globals, file_idx: u32, file: &File, builtin: bool, stem:
         builtin,
         diags: Vec::new(),
         lines: Vec::new(),
-        // Feliz and Elmish live in the React part of the runtime (`$R`, /_elc/react.js); everything else in `$`
-        js_path: if builtin && matches!(stem, "Feliz" | "Elmish") { vec![REACT_RUNTIME.into()] } else { Vec::new() },
+        js_path: match origin {
+            Origin::Package(module) => vec![format!("{}{}", PACKAGE_MODULE, module).into()],
+            _ => Vec::new(),
+        },
         user_prefix: Vec::new(),
         declared: Vec::new(),
     };
@@ -145,6 +162,7 @@ pub fn collect(g: &mut Globals, file_idx: u32, file: &File, builtin: bool, stem:
     for d in &file.decls {
         match d {
             Decl::Module(m) => {
+                cx.auto_open_check(m);
                 let full: Sym = m.name.name.clone();
                 cx.ensure_module(&full);
                 if builtin && &*full == "FSharpCore" {
@@ -197,6 +215,12 @@ pub fn collect(g: &mut Globals, file_idx: u32, file: &File, builtin: bool, stem:
         let decls: Vec<Decl> = loose.into_iter().cloned().collect();
         cx.decls(&decls, &full);
     }
+    // imported components are created by the module that declares Feliz's element type
+    if let Origin::Package(module) = origin {
+        if cx.g.types.get(REACT_ELEMENT).is_some_and(|t| t.file == file_idx) {
+            cx.g.component_module = Some(module.into());
+        }
+    }
     let mut h = DefaultHasher::new();
     cx.lines.hash(&mut h);
     let mut th = DefaultHasher::new();
@@ -231,6 +255,17 @@ impl<'a> SigCtx<'a> {
         }
     }
 
+    /// `[<AutoOpen>]` would have to open the module in every file that opens its parent; elc does not, and
+    /// ignoring the attribute would silently change what names mean.
+    fn auto_open_check(&mut self, m: &ModuleDecl) {
+        if let Some(a) = attr(&m.attrs, "AutoOpen") {
+            self.diags.push(
+                Diagnostic::error("unsupported", "Not supported in elc", a.span, "`[<AutoOpen>]` is not supported by elc.")
+                    .hint(format!("Remove the attribute and `open` the module `{}` where its contents are used.", m.name.name)),
+            );
+        }
+    }
+
     fn type_full(&self, container: &Sym, short: &Sym) -> Sym {
         if self.builtin && &**container == "FSharpCore" {
             short.clone()
@@ -250,6 +285,7 @@ impl<'a> SigCtx<'a> {
                     }
                 }
                 Decl::Module(m) => {
+                    self.auto_open_check(m);
                     let full: Sym = format!("{}.{}", container, m.name.name).into();
                     self.ensure_module(&full);
                     self.g.module_mut(container).modules.insert(m.name.name.clone(), full.clone());
@@ -277,9 +313,12 @@ impl<'a> SigCtx<'a> {
 
     fn open(&mut self, p: &LongIdent) {
         let parts: Vec<&str> = p.parts.iter().map(|x| &*x.name).collect();
-        match self.scope.find_module_path(self.g, &parts) {
-            Some(m) => self.scope.open_module(m),
-            None => {
+        // A path can name several namespaces (the root `App` and an `App` below an opened namespace); F# opens
+        // all of them. The first candidate is opened last, so it wins when both declare a name.
+        let found = self.scope.find_module_paths(self.g, &parts);
+        match found.is_empty() {
+            false => found.into_iter().rev().for_each(|m| self.scope.open_module(m)),
+            true => {
                 let mut d = Diagnostic::error(
                     "unknown-module",
                     "Unknown module or namespace",
@@ -397,12 +436,14 @@ impl<'a> SigCtx<'a> {
                 format!("members {} {}", full, v.join(";"))
             }
         };
-        self.lines.push(line);
-        let def = Arc::new(TypeDef { full: full.clone(), short: td.name.name.clone(), nparams, kind, file: self.file });
+        let rqa = attr(&td.attrs, "RequireQualifiedAccess").is_some();
+        self.lines.push(if rqa { format!("rqa {}", line) } else { line });
+        let def = Arc::new(TypeDef { full: full.clone(), short: td.name.name.clone(), nparams, kind, file: self.file, rqa });
         self.g.types.insert(full.clone(), def.clone());
         // export names
         let mi = self.g.module_mut(container);
         match &def.kind {
+            _ if rqa => {}
             TypeKindDef::Union(cases) => {
                 for (i, c) in cases.iter().enumerate() {
                     mi.cases.insert(c.name.clone(), (full.clone(), i as u32));

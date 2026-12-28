@@ -19,6 +19,7 @@ use rolldown::plugin::{
 };
 use rolldown::{Bundler, BundlerOptions, InputItem, IsExternal, ModuleType, OutputFormat, Platform, PreserveEntrySignatures, RawMinifyOptions};
 use rolldown_common::side_effects::HookSideEffects;
+use rolldown_common::ResolvedExternal;
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions, EventKind};
 
 /// The pinned Rolldown version (part of the npm bundle's cache key).
@@ -110,9 +111,51 @@ impl Plugin for CssPlugin {
     }
 }
 
-/// Pre-bundle npm packages: `inputs` are `(name, entry stub)`, written to `out` as `<name>.js` (+ shared `chunks/`).
+/// URL of the runtime that compiled modules import; a package's JavaScript names it `elc:runtime`.
+const RUNTIME_URL: &str = "/_elc/runtime.js";
+
+/// Where an `elc:` specifier of a package's JavaScript points: the runtime, or a file of a package
+/// (`elc:<PackageId>/<file>`), which is staged under `packages`.
+enum ElcImport {
+    Runtime,
+    File(String),
+}
+
+fn elc_import(specifier: &str, packages: &str) -> Option<ElcImport> {
+    let rest = specifier.strip_prefix("elc:")?;
+    Some(if rest == "runtime" { ElcImport::Runtime } else { ElcImport::File(format!("{}/{}", packages, rest)) })
+}
+
+/// Resolves the `elc:` imports of the packages' JavaScript in the pre-bundle. The runtime stays an import: the
+/// dev server serves it, and the page must have one copy of it.
+#[derive(Debug)]
+struct PackagePlugin {
+    /// Directory the packages' JavaScript is staged in (`<dir>/<PackageId>/…`), written with `/`.
+    packages: String,
+}
+
+impl Plugin for PackagePlugin {
+    fn name(&self) -> Cow<'static, str> {
+        Cow::Borrowed("elc-packages")
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::ResolveId
+    }
+
+    async fn resolve_id(&self, _ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+        Ok(match elc_import(args.specifier, &self.packages) {
+            Some(ElcImport::Runtime) => Some(HookResolveIdOutput { id: RUNTIME_URL.into(), external: Some(ResolvedExternal::Absolute), normalize_external_id: Some(false), ..Default::default() }),
+            Some(ElcImport::File(path)) => Some(HookResolveIdOutput::from_id(path)),
+            None => None,
+        })
+    }
+}
+
+/// Pre-bundle npm packages and the JavaScript of the NuGet packages staged in `packages`: `inputs` are
+/// `(name, entry module)`, written to `out` as `<name>.js` (+ shared `chunks/`).
 /// Returns the stylesheets the packages import, in evaluation order (absolute paths).
-pub fn bundle_npm(root: &Path, inputs: &[(String, String)], out: &Path, prod: bool, css_entry: &str) -> Result<Vec<String>, Vec<String>> {
+pub fn bundle_npm(root: &Path, inputs: &[(String, String)], packages: &Path, out: &Path, prod: bool, css_entry: &str) -> Result<Vec<String>, Vec<String>> {
     let found = Arc::new(Mutex::new(Vec::new()));
     let node_env = if prod { "\"production\"" } else { "\"development\"" };
     let options = BundlerOptions {
@@ -128,7 +171,11 @@ pub fn bundle_npm(root: &Path, inputs: &[(String, String)], out: &Path, prod: bo
         minify: Some(RawMinifyOptions::Bool(prod)),
         ..Default::default()
     };
-    run(root, options, vec![Plugin::new_shared(CssPlugin { css_entry: css_entry.to_string(), found: found.clone() })])?;
+    let plugins = vec![
+        Plugin::new_shared(PackagePlugin { packages: packages.to_string_lossy().replace('\\', "/") }),
+        Plugin::new_shared(CssPlugin { css_entry: css_entry.to_string(), found: found.clone() }),
+    ];
+    run(root, options, plugins)?;
     Ok(std::mem::take(&mut *found.lock().unwrap()))
 }
 
@@ -153,6 +200,12 @@ impl Plugin for AppPlugin {
 
     async fn resolve_id(&self, _ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         let id = args.specifier;
+        // a package's JavaScript: the runtime and the other packages are staged with everything else
+        match elc_import(id, &format!("{}/_elc/npm/{}", self.stage, crate::codegen::PACKAGE_DIR)) {
+            Some(ElcImport::Runtime) => return Ok(Some(HookResolveIdOutput::from_id(format!("{}{}", self.stage, RUNTIME_URL)))),
+            Some(ElcImport::File(path)) => return Ok(Some(HookResolveIdOutput::from_id(path))),
+            None => {}
+        }
         // already a file of the project (the entry, or a path this hook returned)
         if id.strip_prefix(self.root.as_str()).is_some_and(|rest| rest.starts_with('/')) {
             return Ok(None);
@@ -183,7 +236,7 @@ fn is_project_file(id: &str, root: &str) -> bool {
 /// stubs, the runtime or another package import it, and left to the page's import map (as in the dev server, which
 /// serves those files as they are) when one of the project's own JS files does.
 fn is_external(id: &str, importer: Option<&str>, is_resolved: bool, root: &str) -> bool {
-    if is_resolved {
+    if is_resolved || id.starts_with("elc:") {
         return false;
     }
     let bare = !(id.starts_with('.') || id.starts_with('/'));
@@ -247,11 +300,20 @@ mod tests {
         // hoisted or linked package), left to the import map in the project's own JS files
         for id in ["lodash", "@scope/pkg/sub"] {
             assert!(is_external(id, own, false, "/p") && is_external(id, Some("/p/src/js/x.js"), false, "/p"), "{} in a project file stays an import", id);
-            for importer in ["/p/.elc/build-src/_elc/npm/lodash.js", "/p/.elc/build-src/_elc/react.js", "/p/node_modules/a/index.js", "/node_modules/a/index.js", "/px/a.js"] {
+            for importer in ["/p/.elc/build-src/_elc/npm/lodash.js", "/p/.elc/build-src/_elc/npm/_pkg/Elc.Feliz/Feliz.js", "/p/node_modules/a/index.js", "/node_modules/a/index.js", "/px/a.js"] {
                 assert!(!is_external(id, Some(importer), false, "/p"), "{} imported by {} is bundled", id, importer);
             }
         }
         assert!(!is_external("lodash", own, true, "/p"), "only specifiers as written are checked");
+        // a package's JavaScript names the runtime and other packages with `elc:`; the plugins resolve those
+        assert!(!is_external("elc:runtime", Some("/p/.elc/build-src/_elc/npm/_pkg/Elc.Feliz/Feliz.js"), false, "/p"));
+    }
+
+    #[test]
+    fn elc_imports() {
+        assert!(matches!(elc_import("elc:runtime", "/s"), Some(ElcImport::Runtime)));
+        assert!(matches!(elc_import("elc:Elc.Elmish/Elmish.js", "/s"), Some(ElcImport::File(p)) if p == "/s/Elc.Elmish/Elmish.js"));
+        assert!(elc_import("react", "/s").is_none() && elc_import("./elc:runtime", "/s").is_none());
     }
 
     #[test]

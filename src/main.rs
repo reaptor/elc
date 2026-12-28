@@ -1,34 +1,25 @@
-// The AST and environments keep spans, attributes and names that tooling (and future passes) read.
-#![allow(dead_code)]
-
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-mod assets;
-mod ast;
-mod bench;
-mod bundler;
-mod check;
-mod codegen;
-mod deps;
-mod diag;
-mod driver;
-mod lexer;
-mod parser;
-mod project;
-mod server;
-mod span;
+use elc::project::ProjectSpec;
+use elc::{assets, bench, deps, diag, driver, parser, project, restore, server, span};
 
 use std::path::PathBuf;
 use std::time::Instant;
+
+/// `[dir|file.fsproj|file.fs] [--root dir]`: what to compile and, when the entry project is not at the web root, where that is.
+fn project_spec(args: &[String]) -> ProjectSpec {
+    let entry = PathBuf::from(args.get(2).filter(|a| !a.starts_with("--")).map(|s| s.as_str()).unwrap_or("."));
+    let root = args.iter().position(|a| a == "--root").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    ProjectSpec { entry, root, package_sources: Vec::new() }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     match cmd {
         "check" => {
-            let dir = PathBuf::from(args.get(2).map(|s| s.as_str()).unwrap_or("."));
-            let proj = match project::load(&dir) {
+            let proj = match project::load_spec(&project_spec(&args)) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("error: {}", e);
@@ -38,7 +29,7 @@ fn main() {
             let t0 = Instant::now();
             let mut d = driver::Driver::new();
             let t_models = t0.elapsed();
-            d.set_files(&proj.files, &proj.root);
+            let read_errors = d.set_project(&proj);
             let t1 = Instant::now();
             let res = d.build();
             let t_build = t1.elapsed();
@@ -47,8 +38,24 @@ fn main() {
                 "{} error(s), {} warning(s); models {:?}, build {:?}",
                 res.errors, res.warnings, t_models, t_build
             );
-            if !res.ok {
+            for e in &read_errors {
+                eprintln!("error: {}", e);
+            }
+            if !res.ok || !read_errors.is_empty() {
                 std::process::exit(1);
+            }
+        }
+        "restore" => {
+            let http = restore::Http::new();
+            match restore::restore(&project_spec(&args), &restore::Options::new(&http)) {
+                Ok(report) => eprint!("{}", report.summary()),
+                Err(errors) => {
+                    for e in &errors {
+                        print!("{}", e.render(true));
+                    }
+                    eprintln!("{} error(s); the project is not restored", errors.len());
+                    std::process::exit(1);
+                }
             }
         }
         "new" => {
@@ -68,22 +75,20 @@ fn main() {
             std::fs::write(dir.join("index.html"), assets::TEMPLATE_INDEX.replace("<title>Counter</title>", &format!("<title>{}</title>", proj_name))).unwrap();
             std::fs::write(dir.join("package.json"), assets::template_package_json(&proj_name)).unwrap();
             std::fs::write(dir.join(".gitignore"), "bin/\nobj/\ndist/\nnode_modules/\n.elc/\n").unwrap();
-            eprintln!("created {}\n\n  cd {}\n  bun install      (or: npm install)\n  elc dev\n", dir.display(), dir.display());
+            eprintln!("created {}\n\n  cd {}\n  elc restore\n  elc dev\n", dir.display(), dir.display());
         }
         "bench" => {
             let num = |flag: &str, d: usize| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(d);
             bench::run(num("--files", 50), num("--fns", 20));
         }
         "dev" => {
-            let dir = PathBuf::from(args.get(2).filter(|a| !a.starts_with("--")).map(|s| s.as_str()).unwrap_or("."));
             let port: u16 = args.iter().position(|a| a == "--port").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok()).unwrap_or(3000);
-            server::run(dir, port);
+            server::run(project_spec(&args), port);
         }
         "build" => {
-            let dir = PathBuf::from(args.get(2).filter(|a| !a.starts_with("--")).map(|s| s.as_str()).unwrap_or("."));
             let out = PathBuf::from(args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)).map(|s| s.as_str()).unwrap_or("dist"));
             let minify = !args.iter().any(|a| a == "--no-minify");
-            let proj = match project::load(&dir) {
+            let proj = match project::load_spec(&project_spec(&args)) {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("error: {}", e);
@@ -91,11 +96,14 @@ fn main() {
                 }
             };
             let mut d = driver::Driver::new();
-            d.set_files(&proj.files, &proj.root);
+            let read_errors = d.set_project(&proj);
             let res = d.build();
             print!("{}", d.render_all(&res, true));
-            if !res.ok {
-                eprintln!("{} error(s); nothing written", res.errors);
+            for e in &read_errors {
+                eprintln!("error: {}", e);
+            }
+            if !res.ok || !read_errors.is_empty() {
+                eprintln!("{} error(s); nothing written", res.errors + read_errors.len());
                 std::process::exit(1);
             }
             let clashes = d.output_collisions(&proj.root);
@@ -104,9 +112,9 @@ fn main() {
                 eprintln!("{} error(s); nothing written", clashes.len());
                 std::process::exit(1);
             }
-            // npm packages (and React, for Feliz/Elmish): bundled into the app's module below; the unbundled build
+            // npm packages and the packages' JavaScript: bundled into the app's module below; the unbundled build
             // pre-bundles them with Rolldown instead, as the dev server does
-            let reqs = driver::Driver::npm_requirements(&res);
+            let reqs = d.npm_requirements(&res);
             let deps = if reqs.is_empty() || minify {
                 None
             } else {
@@ -120,10 +128,10 @@ fn main() {
                     }
                 }
             };
-            let entry = d.files.last().map(|f| f.stem.clone()).unwrap_or_default();
+            let entry = d.files.last().map(|f| f.id.clone()).unwrap_or_default();
             // the compiled modules, the elc runtime and the npm packages become one minified module, bundled with Rolldown
             let app = if minify && !d.files.is_empty() {
-                let modules: Vec<(&str, &str)> = d.files.iter().zip(res.outputs.iter()).map(|(f, o)| (f.stem.as_str(), o.js.as_deref().unwrap())).collect();
+                let modules: Vec<(&str, &str)> = d.files.iter().zip(res.outputs.iter()).map(|(f, o)| (f.id.as_str(), o.js.as_deref().unwrap())).collect();
                 match deps::bundle_app(&proj.root, &modules, &entry, &reqs) {
                     Ok(a) => Some(a),
                     Err(errs) => {
@@ -138,7 +146,7 @@ fn main() {
             };
             // the modules and the runtime files are elc's own output: drop what an earlier build (of either kind) left there
             for f in &d.files {
-                let _ = std::fs::remove_file(out.join(format!("{}.js", f.stem)));
+                let _ = std::fs::remove_file(out.join(format!("{}.js", f.id)));
             }
             let _ = std::fs::remove_dir_all(out.join("_elc").join("chunks"));
             let npm_out = out.join("_elc").join("npm");
@@ -152,7 +160,9 @@ fn main() {
                 None => {
                     std::fs::create_dir_all(out.join("_elc")).unwrap();
                     for (f, o) in d.files.iter().zip(res.outputs.iter()) {
-                        std::fs::write(out.join(format!("{}.js", f.stem)), o.js.as_ref().unwrap()).unwrap();
+                        let dest = out.join(format!("{}.js", f.id));
+                        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                        std::fs::write(dest, o.js.as_ref().unwrap()).unwrap();
                     }
                     for (name, text) in assets::RUNTIME_FILES {
                         std::fs::write(out.join("_elc").join(name), text).unwrap();
@@ -188,7 +198,7 @@ fn main() {
         }
         _ => {
             eprintln!(
-                "elc — a fast F# (subset) to JavaScript compiler\n\nusage:\n  elc new <dir>                 create a project\n  elc dev [dir] [--port N]      dev server with live error overlay and hot update\n  elc build [dir] [--out dist]  compile to static files, bundled and minified (--no-minify: one file per module)\n  elc check <dir|file.fs>       type-check only\n  elc bench [--files N --fns M] benchmark the compiler on a synthetic project"
+                "elc — a fast F# (subset) to JavaScript compiler\n\nusage:\n  elc new <dir>                 create a project\n  elc restore [dir]             fetch the project's NuGet packages and the npm packages they need\n  elc dev [dir] [--port N]      dev server with live error overlay and hot update\n  elc build [dir] [--out dist]  compile to static files, bundled and minified (--no-minify: one file per module)\n  elc check <dir|file.fs>       type-check only\n  elc bench [--files N --fns M] benchmark the compiler on a synthetic project"
             );
         }
     }
@@ -222,7 +232,7 @@ fn copy_static(root: &std::path::Path, dir: &std::path::Path, out: &std::path::P
             copy_static(root, &p, out);
         } else {
             let ext = p.extension().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-            let npm_file = matches!(name.as_str(), "package.json" | "package-lock.json" | "bun.lock" | "bun.lockb" | "yarn.lock" | "pnpm-lock.yaml");
+            let npm_file = name == "package.json" || name == restore::LOCK_FILE || restore::PACKAGE_MANAGER_LOCKS.iter().any(|(f, _)| *f == name);
             if matches!(ext.as_str(), "fs" | "fsproj" | "fsx") || name.starts_with('.') || name == "index.html" || npm_file {
                 continue;
             }

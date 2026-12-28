@@ -52,7 +52,8 @@ enum Dest {
 
 pub struct Codegen<'a> {
     chk: &'a Checked,
-    stems: &'a [String],
+    /// Output id of every user file (`/<id>.js`), see `driver::module_ids`.
+    ids: &'a [String],
     base: u32,
     cur_file: u32,
     names: HashMap<BindId, String>,
@@ -70,8 +71,10 @@ pub struct Codegen<'a> {
     pub npm: Vec<(String, String)>,
     /// Stylesheets from npm packages (`importSideEffects "pkg/x.css"`).
     pub npm_css: Vec<String>,
-    /// The module uses the React part of the runtime (Feliz DSL, Elmish, imported components).
-    pub uses_react: bool,
+    /// Package modules (`<PackageId>/<Stem>`) this module uses, with their import aliases.
+    pub packages: BTreeMap<String, String>,
+    /// The package module whose `component` creates imported components (`Globals::component_module`).
+    pub component_module: Option<String>,
 }
 
 /// `react`, `@scope/pkg/sub`: a package import (resolved from node_modules by the deps step), not a path or URL.
@@ -83,6 +86,15 @@ pub fn is_bare_specifier(path: &str) -> bool {
 /// URL of the pre-bundled entry stub of a bare specifier.
 pub fn npm_stub_url(spec: &str) -> String {
     format!("/_elc/npm/{}.js", spec)
+}
+
+/// Directory, below what is served as /_elc/npm/, that holds the packages' JavaScript (`_pkg/<PackageId>/…`).
+pub const PACKAGE_DIR: &str = "_pkg";
+
+/// URL of a package's JavaScript module (`<PackageId>/<Stem>`). It is bundled with the npm packages, so that the
+/// two share one React.
+pub fn package_module_url(module: &str) -> String {
+    format!("/_elc/npm/{}/{}.js", PACKAGE_DIR, module)
 }
 
 fn is_trivial(s: &str) -> bool {
@@ -114,10 +126,10 @@ enum Head {
 }
 
 impl<'a> Codegen<'a> {
-    pub fn new(chk: &'a Checked, stems: &'a [String], base: u32, cur_file: u32) -> Codegen<'a> {
+    pub fn new(chk: &'a Checked, ids: &'a [String], base: u32, cur_file: u32) -> Codegen<'a> {
         Codegen {
             chk,
-            stems,
+            ids,
             base,
             cur_file,
             names: HashMap::new(),
@@ -132,7 +144,8 @@ impl<'a> Codegen<'a> {
             src_dir: String::new(),
             npm: Vec::new(),
             npm_css: Vec::new(),
-            uses_react: false,
+            packages: BTreeMap::new(),
+            component_module: None,
         }
     }
 
@@ -212,7 +225,13 @@ impl<'a> Codegen<'a> {
     }
 
     fn user_import(&mut self, file: u32) -> String {
-        let alias = format!("$m_{}", self.stems[(file - self.base) as usize]);
+        let id = &self.ids[(file - self.base) as usize];
+        // an id with a path (`src/Pages/Page`) is not an identifier; the file index keeps the alias unique
+        let alias = if id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            format!("$m_{}", id)
+        } else {
+            format!("$m_{}_{}", id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '$' { c } else { '_' }).collect::<String>(), file - self.base)
+        };
         self.file_imports.entry(file).or_insert_with(|| alias.clone());
         alias
     }
@@ -220,11 +239,9 @@ impl<'a> Codegen<'a> {
     fn js_ref(&mut self, js: &JsRef) -> String {
         match js {
             JsRef::Model(p) => {
-                let (mut out, rest) = if p.first().map_or(false, |x| &**x == crate::check::sigs::REACT_RUNTIME) {
-                    self.uses_react = true;
-                    (String::from("$R"), &p[1..])
-                } else {
-                    (String::from("$"), &p[..])
+                let (mut out, rest) = match p.first().and_then(|x| x.strip_prefix(crate::check::sigs::PACKAGE_MODULE)) {
+                    Some(module) => (self.package_import(module), &p[1..]),
+                    None => (String::from("$"), &p[..]),
                 };
                 for part in rest {
                     if part.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$') {
@@ -247,6 +264,12 @@ impl<'a> Codegen<'a> {
             JsRef::Import { selector, path } | JsRef::Component { selector, path, .. } => self.import_alias(selector, path),
             JsRef::Emit(t) => t.clone(),
         }
+    }
+
+    /// Alias of a package's JavaScript module, imported as a namespace.
+    fn package_import(&mut self, module: &str) -> String {
+        let alias = format!("$p_{}", module.chars().map(|c| if c.is_ascii_alphanumeric() || c == '$' { c } else { '_' }).collect::<String>());
+        self.packages.entry(module.to_string()).or_insert(alias).clone()
     }
 
     /// Hoisted `import { sel as $iN } from "path"` (deduplicated); returns the alias.
@@ -304,10 +327,14 @@ impl<'a> Codegen<'a> {
     /// generated value of `props[i]` (None = optional argument not given).
     fn component_call(&mut self, js: &JsRef, props: &[PropParam], vals: Vec<Option<String>>) -> String {
         let comp = self.js_ref(js);
-        self.uses_react = true;
+        // the binding returns `ReactElement`, so the package that declares it is referenced
+        let create = match self.component_module.clone() {
+            Some(module) => format!("{}.component", self.package_import(&module)),
+            None => "(() => { throw new Error(\"elc: no referenced package declares Feliz.ReactElement\"); })".to_string(),
+        };
         if let (Some(p), Some(Some(v))) = (props.first(), vals.first()) {
             if p.kind == PropKind::Spread {
-                return format!("$R.component({}, {})", comp, v);
+                return format!("{}({}, {})", create, comp, v);
             }
         }
         let mut fields = Vec::new();
@@ -325,7 +352,7 @@ impl<'a> Codegen<'a> {
                 fields.push(format!("$key: {}", fields.last().unwrap().split_once(": ").unwrap().1));
             }
         }
-        format!("$R.component({}, {{{}}})", comp, fields.join(", "))
+        format!("{}({}, {{{}}})", create, comp, fields.join(", "))
     }
 
     /// `./x.js` / `../x.js` are relative to the source file; they are served from the project root.
@@ -355,7 +382,7 @@ impl<'a> Codegen<'a> {
     }
 
     // ------------------------------------------------------------------ entry
-    pub fn gen_file(&mut self, file: &File, stem: &str) -> String {
+    pub fn gen_file(&mut self, file: &File, id: &str) -> String {
         // reserve all top-level names so locals never shadow them
         self.reserve_top_names(&file.decls, &mut Vec::new());
         let mut body = Block::default();
@@ -372,12 +399,12 @@ impl<'a> Codegen<'a> {
             self.decls(&v, &mut Vec::new(), &mut body);
         }
         let mut out = String::new();
-        out.push_str(&format!("// {}\nimport * as $ from \"/_elc/runtime.js\";\n", stem));
-        if self.uses_react {
-            out.push_str("import * as $R from \"/_elc/react.js\";\n");
+        out.push_str(&format!("// {}\nimport * as $ from \"/_elc/runtime.js\";\n", id));
+        for (module, alias) in &self.packages {
+            out.push_str(&format!("import * as {} from {};\n", alias, js_str(&package_module_url(module))));
         }
         for (f, alias) in &self.file_imports {
-            out.push_str(&format!("import * as {} from \"/{}.js\";\n", alias, self.stems[(*f - self.base) as usize]));
+            out.push_str(&format!("import * as {} from \"/{}.js\";\n", alias, self.ids[(*f - self.base) as usize]));
         }
         for l in &self.extra_imports {
             out.push_str(l);

@@ -1,15 +1,11 @@
 // elc's Feliz-style DSL (Html / prop / style / length) producing React elements, like Feliz 3 does.
-// React is injected with setReact (runtime/react.js does it with the pre-bundled npm react), so this module has no imports
-// that need node_modules. ReactElement = a React element (or string/number/null); IReactProperty = [key, value].
-import { listToArray, listOfArray, round } from "./core.js";
+// ReactElement = a React element (or string/number/null); IReactProperty = [key, value].
+import { createElement, Fragment } from "react";
+import { listToArray, listOfArray, round } from "elc:runtime";
 import { PROP_KEY, PROP_JOIN, PROP_NESTED, STYLE_KEY, STYLE_NESTED } from "./feliz_tables.js";
 
-let R = null;
-/** Install React: {createElement, Fragment}. */
-export function setReact(react) { R = react; }
 function h(type, props, children) {
-  if (R === null) throw new Error("elc: React is not loaded (runtime/react.js was not imported)");
-  return children && children.length ? R.createElement(type, props, ...children) : R.createElement(type, props);
+  return children && children.length ? createElement(type, props, ...children) : createElement(type, props);
 }
 /** `[<ReactComponent("X", "pkg")>]` call sites: createElement(Imported, props). An array `children` prop is passed as
  *  createElement's child arguments, like Feliz passes element children, so React does not ask for keys. */
@@ -59,7 +55,7 @@ const htmlBase = {
   // `Html.text "s"` is a text node; `Html.text [ props ]` is the SVG <text> element
   text: v => (isCons(v) ? element("text", v) : v == null ? null : v),
   none: null,
-  fragment: children => { const out = []; pushChildren(out, children); return h(R && R.Fragment, null, out); },
+  fragment: children => { const out = []; pushChildren(out, children); return h(Fragment, null, out); },
 };
 for (const [alias, tag] of Object.entries(HTML_ALIASES)) htmlBase[alias] = make(tag);
 // every other `Html.xxx` is the element named xxx

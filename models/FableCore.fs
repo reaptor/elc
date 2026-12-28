@@ -17,6 +17,11 @@ module Async =
     let AwaitPromise (promise: JS.Promise<'T>) : Async<'T> = jsNative
     let StartAsPromise (computation: Async<'T>) : JS.Promise<'T> = jsNative
 
+namespace System
+
+// What a subscription returns. At runtime: any object with a `Dispose()` method.
+type IDisposable = class end
+
 namespace System.Threading.Tasks
 
 type Task<'T> = class end

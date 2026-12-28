@@ -1,11 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { installReact, Fragment, textOf } from "./fakereact.mjs";
-import * as $ from "../../runtime/core.js";
-import { Html, prop, style, length, component } from "../../runtime/feliz.js";
+import { Fragment, textOf } from "./fakereact.mjs";
+import * as $ from "elc:runtime";
+import { Html, prop, style, length, component } from "../Elc.Feliz/elc/Feliz.js";
 
-installReact();
 const L = $.listOfArray;
 
 test("element DSL: props list, children list, text, single element", () => {
@@ -109,8 +108,8 @@ test("imported components and fragments", () => {
 });
 
 test("every prop/style keyword member of the model exists at runtime", () => {
-  // models/Feliz.fs: `module prop =` / `module style =` hold `type <name> =` with `static member <kw> : ...` keywords
-  const model = readFileSync(new URL("../../models/Feliz.fs", import.meta.url), "utf8");
+  // Feliz.fs: `module prop =` / `module style =` hold `type <name> =` with `static member <kw> : ...` keywords
+  const model = readFileSync(new URL("../Elc.Feliz/elc/Feliz.fs", import.meta.url), "utf8");
   const missing = [];
   let rt = null, typ = null;
   for (const line of model.split("\n")) {
@@ -130,7 +129,7 @@ test("every prop/style keyword member of the model exists at runtime", () => {
 });
 
 test("every onChange CompiledName in the model has a handler", () => {
-  const model = readFileSync(new URL("../../models/Feliz.fs", import.meta.url), "utf8");
+  const model = readFileSync(new URL("../Elc.Feliz/elc/Feliz.fs", import.meta.url), "utf8");
   const names = [...model.matchAll(/CompiledName\("(on\w+)"\)/g)].map(m => m[1]);
   assert.ok(names.length >= 7);
   for (const n of names) {

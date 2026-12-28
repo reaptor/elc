@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate runtime/feliz_tables.js from the real Feliz sources (dev-time tool; needs the NuGet cache).
+"""Generate Elc.Feliz/elc/feliz_tables.js from the real Feliz sources (dev-time tool; needs the NuGet cache).
    python3 scripts/gen_feliz_tables.py [path/to/feliz/3.3.3/fable]
 
 The runtime's `prop`/`style` Proxies read these tables so that elc produces exactly the React props that
@@ -98,6 +98,6 @@ js = [
     f"export const STYLE_NESTED = {json.dumps(sn, separators=(',', ':'))};",
     "",
 ]
-out = root / "runtime/feliz_tables.js"
+out = root / "Elc.Feliz/elc/feliz_tables.js"
 out.write_text("\n".join(js))
 print(f"wrote {out}: {len(pk)} prop keys, {len(pj)} joins, {len(pn)} nested prop types, {len(sk)} style keys, {len(sn)} nested style types, {out.stat().st_size} bytes")

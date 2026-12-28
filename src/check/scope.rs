@@ -91,13 +91,27 @@ impl Scope {
         out
     }
 
+    /// Every module `A.B.C` can name. Several modules may be visible as `A` (a root namespace and a namespace of
+    /// the same name below an opened one); F# searches all of them, so the path is followed through each.
+    pub fn find_module_paths(&self, g: &Globals, parts: &[&str]) -> Vec<Sym> {
+        let mut cur = self.find_modules(g, parts[0]);
+        for p in &parts[1..] {
+            let mut next: Vec<Sym> = Vec::new();
+            for m in &cur {
+                if let Some(n) = g.modules.get(m).and_then(|mi| mi.modules.get(*p)) {
+                    if !next.contains(n) {
+                        next.push(n.clone());
+                    }
+                }
+            }
+            cur = next;
+        }
+        cur
+    }
+
     /// Resolve `A.B.C` where every part names a module/namespace.
     pub fn find_module_path(&self, g: &Globals, parts: &[&str]) -> Option<Sym> {
-        let mut cur = self.find_module(g, parts[0])?;
-        for p in &parts[1..] {
-            cur = g.modules.get(&cur)?.modules.get(*p)?.clone();
-        }
-        Some(cur)
+        self.find_module_paths(g, parts).into_iter().next()
     }
 
     pub fn find_type(&self, g: &Globals, name: &str) -> Option<Sym> {
@@ -159,9 +173,10 @@ impl Scope {
     }
 
     /// Bring a type's cases and labels (declared in the current file) into local scope.
+    /// `[<RequireQualifiedAccess>]` types only contribute their name: cases and labels need `Type.` in front.
     pub fn add_type_names(&mut self, g: &Globals, short: &Sym, full: &Sym) {
         self.types.insert(short.clone(), full.clone());
-        if let Some(td) = g.types.get(full) {
+        if let Some(td) = g.types.get(full).filter(|td| !td.rqa) {
             match &td.kind {
                 TypeKindDef::Union(cases) => {
                     for (i, c) in cases.iter().enumerate() {
@@ -232,7 +247,14 @@ impl<'a> TyCtx<'a> {
             },
             TypeExprKind::Wild => match tv {
                 TvMode::Infer(_, infer) => infer.fresh(),
-                _ => err_ty(),
+                _ => {
+                    // other files are checked against this signature alone, so nothing is left to infer it from
+                    self.diags.push(
+                        Diagnostic::error("unsupported", "Not supported in elc", te.span, "A `_` type in a public signature or a type declaration is not supported by elc.")
+                            .hint("Write the type out, or use a type variable such as `'a`."),
+                    );
+                    err_ty()
+                }
             },
             TypeExprKind::Fun(a, b) => {
                 let a = self.resolve(a, tv);
@@ -280,10 +302,7 @@ impl<'a> TyCtx<'a> {
             self.scope.find_type(self.g, n)
         } else {
             let (last, prefix) = parts.split_last().unwrap();
-            match self.scope.find_module_path(self.g, prefix) {
-                Some(m) => self.g.modules.get(&m).and_then(|mi| mi.types.get(*last).cloned()),
-                None => None,
-            }
+            self.scope.find_module_paths(self.g, prefix).iter().find_map(|m| self.g.modules.get(m).and_then(|mi| mi.types.get(*last).cloned()))
         };
         let Some(full) = full else {
             let name = parts.join(".");
