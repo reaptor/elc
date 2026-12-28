@@ -1,5 +1,9 @@
 # elc — a fast F# → JavaScript dev compiler
 
+> [!WARNING]
+> **elc is experimental and at an early stage.** It supports only part of F#, anything may change without notice, and
+> the `Elc.*` packages are not published on NuGet yet. Do not use it in production.
+
 `elc` compiles a **strict subset of F#** to JavaScript and runs a dev server that shows compile errors in
 the terminal *and* in the browser, updating on every save. It is written in Rust and needs no dotnet or node; it compiles
 ~100 000 lines in ~45 ms, and editing a function body is re-checked and hot-swapped in ~2 ms.
