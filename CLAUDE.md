@@ -15,8 +15,10 @@ Packages plan (React out of elc, `elc/` folders, `elc restore`): milestone M7 in
 User-facing docs: `README.md`. JS value representation contract: `docs/REPR.md`. Package format: `docs/PACKAGES.md`.
 
 elc is a library (`src/lib.rs`) plus a thin `elc` binary (`src/main.rs`), and must stay shippable on its own: it never
-depends on the `elmish-land` crate, which links it. The elmish-land repository has a copy of this crate in `rust/elc`,
-with the packages in `rust/packages`; paths that start with `rust/` or `plans/` below are in that repository.
+depends on the `elmish-land` crate, which links it. This repository is the original: elmish-land has it as a git submodule
+in `rust/elc`, pinned to a commit, and builds its CLI (`rust/cli`) against it. A change here reaches elmish-land when the
+submodule is moved to a newer commit there, so push here first. Paths in this file that start with `rust/` or `plans/`
+are in the elmish-land repository.
 
 ## Core principles (do not break)
 
